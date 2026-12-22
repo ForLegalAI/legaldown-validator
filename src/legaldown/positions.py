@@ -552,7 +552,7 @@ class Repeated:
     *why*: ``"repeated"`` (the same YAML key written again, of the same YAML type: invalid YAML), ``"text"`` (a
     different YAML key that the model reads as the same text, as ``1`` and ``'1'``), ``"value"`` (keys of
     other types that Python holds as one, in a question's ``default``, where the YAML types stay: ``1`` and
-    ``1.0``) or ``"merge"`` (a merge key ``<<`` written again in the mapping, which the reader merges all the
+    ``1.0``) or ``"merge"`` (a merge key ``<<`` written again in the mapping, which PyYAML reads all the
     same, #133). *by_written* and *by_line* are the key that repeats it, or the one the model holds (always a line: an
     aliased key is at its alias, #133). An aliased
     key is where its alias is written (#133). *field* is the top-level frontmatter key the mapping is under (the
@@ -703,7 +703,8 @@ def repeated_keys(
     reader flattens them, and the mapping's own after, and the last entry of a key that the flattened mapping
     has is the one held: which entry of a source that is is read off the flattened mapping, not worked out,
     since PyYAML releases differ (6.0.4 reads a list of sources first to last and keeps a source's first
-    entry of a key it has met; earlier ones read a list last to first and keep a source's last entry). *merges* holds, for each mapping that merges keys
+    entry of a key it has met; 6.0.5 reads a list last to first, keeps a source's last entry, but for a key an
+    alias brings in twice, and merges the last ``<<`` of a mapping alone). *merges* holds, for each mapping that merges keys
     in, the entries written in it and the sources it merges (``parser._StrDateSafeLoader.flatten_mapping``). A
     source is judged as a mapping of its own, but only for the entries that are held in the mapping that merges
     it: an entry that a later one takes the place of, a key written in the mapping or a later source, is never
@@ -777,16 +778,14 @@ def repeated_keys(
             mapping = _Mapping(node, path, block, breaks, first_line)
             merged_twice = (merge_keys or {}).get(node, [])
             for entry, again in zip(merged_twice, merged_twice[1:], strict=False):
-                # `<<` written again: one key to YAML, which a strict reader rejects; this one merges both (#133).
+                # `<<` written again: one key to YAML, which a strict reader rejects (#133).
                 if (id(node), id(entry)) not in reported:
                     reported.add((id(node), id(entry)))
                     found.append(mapping.repeat(entry, "merge", again, aliases))
             for slot, group in groups.items():
                 if held is not None:
                     # The entry the mapping that merges this one holds, as the reader flattened it: the last one
-                    # the flattened mapping has of the key. PyYAML 6.0.4 keeps a source's first entry of a key
-                    # it has met (by the key's text object) and reads a list of sources first to last; earlier
-                    # releases read a list last to first and keep a source's last entry.
+                    # the flattened mapping has of the key, whichever that is in the PyYAML release installed.
                     kept = [entry for entry in group if id(entry) in held]
                     if not kept:
                         continue  # an entry of a later source, or of the mapping, takes its place: not read

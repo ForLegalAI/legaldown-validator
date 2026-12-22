@@ -292,17 +292,33 @@ def test_an_entry_of_a_later_source_that_an_earlier_one_overrides_is_not_read():
     ]
 
 
+#: Whether PyYAML merges the last `<<` of a mapping alone, the last entry of a key and the first source of a list winning
+#: (6.0.5), but for a key that an alias brings in twice. 6.0.4 merges every `<<`, and keeps the first entry it meets of a one-character key and the last of another.
+ONE_MERGE = yaml.safe_load("{<<: {a: 1}, <<: {b: 1}}") == {"b": 1}
+
+
 def test_a_source_of_a_source_is_judged_as_the_reader_holds_it():
-    # PyYAML 6.0.4 keeps the first entry of a one-character key it merges: the source of the source's `a`
-    # comes first and is held, so its repeated `b` is read and reported (CONFORMANCE.md).
+    # The source's own `a` is over that of its source, whose repeated `b` is then not read; to PyYAML 6.0.4 the
+    # one-character key met first is held, and its `b` is read and reported (CONFORMANCE.md).
     front = "x:\n  <<: {<<: {a: {b: 1, b: 2}}, a: 1}\n"
-    assert yaml.safe_load(front) == {"x": {"a": {"b": 2}}}
-    assert [m for _l, _lvl, m in _found(front)] == [
+    assert yaml.safe_load(front) == {"x": {"a": 1 if ONE_MERGE else {"b": 2}}}
+    assert [m for _l, _lvl, m in _found(front)] == ([] if ONE_MERGE else [
         "The `x.<<.<<.a` key `b` is written again at line 3: this entry is ignored."
-    ]
-    # A longer key is not merged once: the source's own `fee` comes last and is held, the inner one not read.
+    ])
+    # A longer key: the source's own `fee` comes last and is held by both, the inner one not read.
     front = "x:\n  <<: {<<: {fee: {b: 1, b: 2}}, fee: 1}\n"
     assert yaml.safe_load(front) == {"x": {"fee": 1}}
+    assert _found(front) == []
+
+
+def test_a_key_an_alias_brings_into_a_source_twice_is_judged_as_the_reader_holds_it():
+    # Both releases keep the entry they meet first of one key node.
+    front = "x: {<<: {&k fee: 1, *k : 2}}\n"
+    assert yaml.safe_load(front) == {"x": {"fee": 1}}
+    assert [m.split(" is written")[0] for _l, _lvl, m in _found(front)] == ["The `x.<<` key `*k`"]
+    # In a list, 6.0.5 meets the last source first; two sources' entries are precedence, no repeat.
+    front = "x: {<<: [{&k fee: 1}, {*k : 2}]}\n"
+    assert yaml.safe_load(front) == {"x": {"fee": 2 if ONE_MERGE else 1}}
     assert _found(front) == []
 
 
@@ -325,38 +341,39 @@ def test_a_source_judged_for_all_its_keys_and_for_some_is_reported_once():
 
 
 def test_a_key_written_twice_among_two_merges_is_judged_as_the_reader_orders_them():
-    # `<<` twice: PyYAML 6.0.4 keeps the first entry of a one-character key it merges, so the earlier source's `k`
-    # is held and the later source's entries of it are never read.
     # (The second `<<` itself is reported apart, #133: `_beyond_merges` leaves it out here.)
-    assert yaml.safe_load("x:\n  <<: {k: 1}\n  <<: {k: 2, k: 3}\n") == {"x": {"k": 1}}
-    assert _beyond_merges("x:\n  <<: {k: 1}\n  <<: {k: 2, k: 3}\n") == []
-    # the earlier source's entry is held, so what its value repeats is read
-    assert [m for _l, _lvl, m in _beyond_merges("x:\n  <<: {k: {a: 1, a: 2}}\n  <<: {k: 1}\n")] == [
-        "The `x.<<#1.k` key `a` is written again at line 3: this entry is ignored."
-    ]
-    # a longer key goes the other way: the later source's entries are over the earlier's, and a key repeated
-    # inside the later source is a repeat there
+    def subjects(front):
+        return [message.split(" is written")[0] for _line, _level, message in _beyond_merges(front)]
+
+    # The later source is over the earlier one, so its own repeat is read; to PyYAML 6.0.4 the one-character key met
+    # first is held, and the later source's entries of it are never read.
+    front = "x:\n  <<: {k: 1}\n  <<: {k: 2, k: 3}\n"
+    assert yaml.safe_load(front) == {"x": {"k": 3 if ONE_MERGE else 1}}
+    assert subjects(front) == (["The `x.<<#2` key `k`"] if ONE_MERGE else [])
+    # What the value of the earlier entry repeats is read when that entry is held.
+    assert subjects("x:\n  <<: {k: {a: 1, a: 2}}\n  <<: {k: 1}\n") == ([] if ONE_MERGE else ["The `x.<<#1.k` key `a`"])
+    # A longer key: the later source's entries are over the earlier's to both.
     ((line, level, message),) = _beyond_merges("x:\n  <<: {key: 1}\n  <<: {key: 2, key: 3}\n")
     assert (line, level) == (4, "error") and message.startswith("The `x.<<#2` key `key` is written again at line 4")
     assert _beyond_merges("x:\n  <<: {key: {a: 1, a: 2}}\n  <<: {key: 1}\n") == []
-    # but a key only the earlier source has still is
-    assert [m for _l, _lvl, m in _beyond_merges("x:\n  <<: {k: {a: 1, a: 2}}\n  <<: {j: 1}\n")] == [
-        "The `x.<<#1.k` key `a` is written again at line 3: this entry is ignored."
-    ]
+    # A key only the earlier source has is held when that source is merged at all.
+    front = "x:\n  <<: {k: {a: 1, a: 2}}\n  <<: {j: 1}\n"
+    assert yaml.safe_load(front) == {"x": {"j": 1} if ONE_MERGE else {"k": {"a": 2}, "j": 1}}
+    assert subjects(front) == ([] if ONE_MERGE else ["The `x.<<#1.k` key `a`"])
 
 
 def test_a_list_of_sources_and_a_second_merge_are_judged_as_the_reader_holds_them():
-    # PyYAML 6.0.4 reads a list of sources first to last. A one-character key is merged once: the first source's
-    # `a` is held, over the second source's and over a second `<<`.
+    def subjects(front):
+        return [message.split(" key ")[0] for _line, _level, message in _beyond_merges(front)]
+
+    # The first source's `a` is held; and a second `<<` is over both, but to PyYAML 6.0.4.
+    assert subjects("x:\n  <<: [{a: {b: 1, b: 2}}, {a: {c: 1, c: 2}}]\n") == ["The `x.<<[0].a`"]
     front = "x:\n  <<: [{a: {b: 1, b: 2}}, {a: {c: 1, c: 2}}]\n  <<: {a: 1}\n"
-    assert [m.split(" key ")[0] for _l, _lvl, m in _beyond_merges(front)] == ["The `x.<<#1[0].a`"]
-    front = "x:\n  <<: [{a: {b: 1, b: 2}}, {a: {c: 1, c: 2}}]\n"
-    assert [m.split(" key ")[0] for _l, _lvl, m in _found(front)] == ["The `x.<<[0].a`"]
-    # A longer key: the last source's entry is held, and a second `<<` over both.
+    assert subjects(front) == ([] if ONE_MERGE else ["The `x.<<#1[0].a`"])
+    # A longer key: the first source's is held as well, but 6.0.4 holds the last source's; a second `<<` is over both.
     front = "x:\n  <<: [{ab: {b: 1, b: 2}}, {ab: {c: 1, c: 2}}]\n"
-    assert [m.split(" key ")[0] for _l, _lvl, m in _found(front)] == ["The `x.<<[1].ab`"]
-    front = "x:\n  <<: [{ab: {b: 1, b: 2}}, {ab: {c: 1, c: 2}}]\n  <<: {ab: 1}\n"
-    assert _beyond_merges(front) == []
+    assert subjects(front) == ["The `x.<<[0].ab`" if ONE_MERGE else "The `x.<<[1].ab`"]
+    assert subjects(front + "  <<: {ab: 1}\n") == []
 
 
 def _beyond_merges(front):
@@ -586,11 +603,13 @@ def test_an_edit_of_another_field_leaves_the_findings_under_a_field_be():
 
 
 def test_two_sources_of_two_merge_keys_are_told_apart():
-    # #133: each `<<` of a mapping that writes more than one is numbered in the path.
+    # #133: each `<<` of a mapping that writes more than one is numbered in the path, whichever of them are merged.
+    first = [] if ONE_MERGE else ["The `x.<<#1`"]
     found = _beyond_merges("x: {<<: {a: 1, a: 2}, <<: {b: 1, b: 2}}\n")
-    assert [message.split(" key ")[0] for _l, _lvl, message in found] == ["The `x.<<#1`", "The `x.<<#2`"]
-    found = _beyond_merges("x:\n  <<: [{a: 1, a: 2}]\n  <<: [{bb: 1}, {bb: 1, bb: 2}]\n")
-    assert [message.split(" key ")[0] for _l, _lvl, message in found] == ["The `x.<<#1[0]`", "The `x.<<#2[1]`"]
+    assert [message.split(" key ")[0] for _l, _lvl, message in found] == [*first, "The `x.<<#2`"]
+    first = [] if ONE_MERGE else ["The `x.<<#1[0]`"]
+    found = _beyond_merges("x:\n  <<: [{a: 1, a: 2}]\n  <<: [{cc: 1}, {bb: 1, bb: 2}]\n")
+    assert [message.split(" key ")[0] for _l, _lvl, message in found] == [*first, "The `x.<<#2[1]`"]
 
 
 def test_short_paths_whose_keys_are_cut_alike_are_told_apart():

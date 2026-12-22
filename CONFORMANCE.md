@@ -307,7 +307,7 @@ How the rule reads the YAML:
 
 - **A key merged into a mapping (`<<`) is not an entry written there.** A key written over a merged one replaces
   it, as the YAML specification says, and the same key from two merged mappings is a matter of precedence (the
-  first source of a list wins, and the sources of a later `<<` win over an earlier one): neither is a repeat. A merged mapping is judged as a mapping of its own, so a key repeated
+  first source of a list wins, and the sources of a later `<<` win over an earlier one, but as PyYAML has it, below): neither is a repeat. A merged mapping is judged as a mapping of its own, so a key repeated
   in a source is reported at the source (`x.<<`), and so is one in a source of `translations` or `field_types`
   (`translations.<<`), whose own entries stay with the check above. Only the entries of a source that reach the
   mapping are judged: one that the mapping's own key, or a source that wins over it, takes the place of is never
@@ -321,10 +321,11 @@ How the rule reads the YAML:
   entry is the one held.
 - **A `<<` written twice in one mapping** is the same YAML key written again, which a strict reader rejects: an
   Error at each `<<` but the last, naming the one after it (#133). The message does not say that an entry is
-  ignored: PyYAML merges both, and which source's entry of a key is held follows the precedence above. One `<<`
+  ignored: PyYAML 6.0.4 merges both, and 6.0.5 the last alone. One `<<`
   with a list of sources is the form YAML allows. Which entry is held is read off the mapping as the
-  YAML reader flattened it, not worked out, because PyYAML releases differ. PyYAML 6.0.4, which the package
-  requires, reads a list of sources first to last, and keeps the first entry it met of a key whose text is the same
+  YAML reader flattened it, not worked out, because PyYAML releases differ. PyYAML 6.0.5 has the precedence above, and keeps the last entry of
+  a key repeated in a source, but for a key an alias brings in twice (`{&k fee: 1}` and `{*k : 2}`): it reads a list of
+  sources last to first, and keeps the entry of that key it met first. PyYAML 6.0.4, the oldest the package takes, reads a list of sources first to last, and keeps the first entry it met of a key whose text is the same
   Python string object: in CPython that is a one-character key (`a`) or an entry an alias brings in twice. For other
   keys, the last entry stays (`x: {<<: {a: 1, a: 2}}` holds `a: 1`; `x: {<<: {fee: 1, fee: 2}}` holds `fee: 2`).
   The finding follows what the reader holds, so it names the entry that is dropped either way.

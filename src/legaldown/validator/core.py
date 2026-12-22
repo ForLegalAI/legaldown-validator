@@ -1696,7 +1696,7 @@ def _pass(
                     paths[mapping] = cut + where_at
             subject = paths[mapping]
             if each.why == "merge":
-                # `<<` written again: the reader merges both, so no entry is ignored as such (#133).
+                # `<<` written again: PyYAML merges both, or from 6.0.5 the last alone, so this does not say which is ignored (#133).
                 message = (
                     f"The {subject} key {_shown(each.written)} is written again{at}: YAML allows a mapping one "
                     f"merge key, and a strict reader rejects the second; write one `<<` with a list of sources."
