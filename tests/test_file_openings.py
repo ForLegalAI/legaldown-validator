@@ -113,6 +113,32 @@ def test_a_document_that_is_no_template_keeps_no_condition_of_an_opening() -> No
     assert dict(result.files) == {"a.lgd": "- a\n\n## S {#s}\n\n- c\n", "f.lgd": "- f\n"}
 
 
+@pytest.mark.parametrize(("body", "attached", "names"), [
+    ("{{include: f.lgd}}\n\nBody {{placeholder: n}}\n", ["f.lgd"], ["f.lgd"]),
+    ("{{include: f.lgd}}\n\n# One\n\n{{include: f.lgd}}\n\n{{placeholder: n}}\n", [], ["f.lgd"]),
+    ("# One\n\n{{include: f.lgd}}\n\n{{placeholder: n}}\n", ["f.lgd"], ["f.lgd"]),
+    ("{{include: outer.lgd}}\n\n# One\n\n{{include: outer.lgd}}\n\n{{placeholder: n}}\n", [], ["f.lgd", "outer.lgd"]),
+    ("{{include: outer.lgd}}\n\nBody {{placeholder: n}}\n", ["f.lgd"], ["f.lgd", "outer.lgd"]),
+])
+def test_a_file_used_in_the_preamble_and_under_a_heading_is_read_as_a_sections(
+    body: str, attached: list[str], names: list[str]
+) -> None:
+    """It is written once: what is text in the one place would be a condition left in the other."""
+    files = {"f.lgd": "- a {when=x}\n\nb\n\n- c\n  - d {when=x}\n", "outer.lgd": "o {when=x}\n\n{{include: f.lgd}}\n"}
+    source = _source(body, *attached, questions="")
+    result = parse_template(source, resolve=files.get).form({"n": "N"}).assemble()
+    assert result.ok and sorted(result.files) == names
+    assert result.files["f.lgd"] == "- a\n\nb\n\n- c\n  - d\n"
+    assert _errors(result.output, dict(result.files), final=True) == []
+
+
+def test_a_fragment_validated_alone_for_a_template_is_held_to_the_same() -> None:
+    document = parse("- P {when=x}\n- B\n\nC {#c when=x}\n\nD {when=x}\n")
+    found = [(d.rule, d.level, d.line) for d in validate(document, fragment=True, template=True).diagnostics
+             if not d.host_dependent]
+    assert found == [("template-fragment-invalid", "error", line) for line in (1, 4, 6)]
+
+
 def test_an_attachment_file_validated_alone_is_read_the_same() -> None:
     document = parse("- a {#a when=x}\n\nSee {{ref: a}}.\n")
     alone = validate(document, fragment=True, fragment_kind="attachment", template=True)

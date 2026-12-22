@@ -208,7 +208,8 @@ class DocumentIndex:
     #: The numbered section index, in document order (positionally paired with
     #: ``Document.sections``).
     sections: list[SectionIndexEntry] = field(default_factory=list)
-    #: The sections by the identifier or path a ``{{ref:}}`` names.
+    #: The sections by the identifier or path a ``{{ref:}}`` names. An anchor before the first heading of a file
+    #: validated as an attachment's is in no section, and so in ``placed_markers`` alone.
     section_lookup: dict[str, SectionIndexEntry] = field(default_factory=dict)
     #: Display text, by definition id, party name, side name, attachment id.
     definition_lookup: dict[str, str] = field(default_factory=dict)

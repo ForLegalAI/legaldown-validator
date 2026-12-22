@@ -144,6 +144,8 @@ boundaries, and the final option (§15.9, `validate(final=True)` or
   an `{{include:}}` wherever it is, and a heading without an explicit identifier. An attachment file
   is held to the `{{include:}}` alone (§12.4, §16.12: "on `{{include:}}` inside an attachment file");
   its conditions are its own, beneath its attachment's `when`, and a drafting note is legal in it.
+  What stands before the first heading of either is read as a section's (below), also of an include fragment
+  that a template could include in its preamble, where a marker would be text.
   Without `template=True` (the default `None`, or `False`) none of these is asked: a conditional
   fragment is only inferred a template, and its host may be a document.
 
@@ -1012,7 +1014,8 @@ Decisions the specification leaves open:
   include is in, so a condition there, on a list item or with an identifier too, is one of a section (§5.7) and
   `template-fragment-invalid`. In a fragment the preamble includes, such a marker is text, as it is in the
   preamble (§4.4). A document that is no template decides no
-  condition: assembly takes its marker out, and leaves what is text.
+  condition: assembly takes its marker out, and leaves what is text. A file it uses in both ways is written once,
+  read as a section's.
 - **A path already judged is judged once.** An include path that file reference checks reported
   (`path-not-relative`, an absolute path or one with a URI scheme; `path-outside-root`, given a
   `document_root`) draws that finding alone: it is not also `include-file-missing` or

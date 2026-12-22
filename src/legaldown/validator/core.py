@@ -1588,8 +1588,9 @@ def _pass(
     # ── Templates and the presence of units (§15.1, §15.3) ──
     # Markers are found first: only a template gives a preamble paragraph's
     # condition its place (§5.7).
-    # A file validated as an attachment's stands under the attachment's heading (``Instance.headed``).
-    headed = mode.fragment and mode.kind == "attachment"
+    # A file validated as an attachment's stands under the attachment's heading (``Instance.headed``). Where a
+    # template includes a fragment is not known, but a condition in it is wrong but for one place (§15.3).
+    headed = mode.fragment and (mode.kind == "attachment" or mode.template is True)
     markers = find_markers(
         document, lex_fragment, where=where, headed=opening_blocks(document) if headed else ()
     ) if combined is None else combined.markers()

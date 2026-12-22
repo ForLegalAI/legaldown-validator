@@ -957,6 +957,7 @@ class _Fragments:
         self._unreadable: set[str] = set()  # reported once, however often it is referenced
         self._placed: dict[str, dict[int | None, list[tuple[int, _Include]]]] = {}
         self._attached: set[str] = set()  # the attachment files already checked as such
+        self._headed: set[str] = set()  # the files that stand under a heading in one of their places
         self._cyclic: dict[int, _Include] = {}  # the includes that closed a cycle, in any chain they were met in
         self._budget = IncludeBudget()
         self._met: set[tuple[str, int]] = set()  # the includes (file, number) already judged
@@ -977,6 +978,8 @@ class _Fragments:
         """The file at *path*, a path a loader may be asked for, read once. If there is none, it is *refused*
         (as *named*, by default *path*, in *file* at *line*) when *report*; if its frontmatter cannot be read, once.
         *headed*: it stands under a heading there (``_read_body``)."""
+        if headed:
+            self._headed.add(path)
         if path in self._read:
             return self._read[path][0]
         if path in self._unreadable:
@@ -1037,6 +1040,7 @@ class _Fragments:
         read as one: an include in it is not assembled (``_attachment_includes``), once however often it is
         attached. (The rest of what is checked of a file is the same for both, or was found by the first.)"""
         assert path in self._read, path
+        self._headed.add(path)
         if path not in self._attached and not self._template:
             self._attached.add(path)
             self.problems += _attachment_includes(self._read[path][1], cache(lex), path)
@@ -1071,9 +1075,27 @@ class _Fragments:
         for include in self._cyclic.values():
             include.target = ""
         self.subs = {path: source for path, (source, _fragment) in self._read.items()}
+        self._read_under_headings()
         # An include that closed a cycle in another chain than the one it was followed in has no target now,
         # and is not the last of its file.
         self.last = {relative: include for relative, include in self._met_includes if include.target}
+
+    def _read_under_headings(self) -> None:
+        """Read the units again of each file that was first met in the preamble and stands under a heading in another
+        place: it is written once, and a condition that is text in one place is none in the other."""
+        left = [path for path in self._headed if path in self.subs]
+        while left:
+            source = self.subs[left.pop()]
+            for include in source.includes:  # (those in a section are in the set already)
+                if include.target in self.subs and include.target not in self._headed:
+                    self._headed.add(include.target)
+                    left.append(include.target)
+            if not source.headed:
+                source.headed = True
+                source.units = _read_body(
+                    source.path, "".join(line + "\n" for line in source.lines), self._read[source.path][1].document, self._declared,
+                    template=self._template, headed=True,
+                ).units
 
     def spliceable(self, path: str) -> bool:
         """Whether the file at *path*, which was read, is a fragment in the sense of §12.2 (``FragmentFile.spliceable``):
