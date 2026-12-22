@@ -134,7 +134,7 @@ class Hazard:
 
 def check_definition_hazards(
     document: Document, result: _Recorder, *, where: Locator | None, template: bool,
-    markers: list | None = None, combined: Combined | None = None, cache: dict | None = None,
+    markers: list | None = None, combined: Combined | None = None, cache: dict | None = None, headed: bool = False,
 ) -> None:
     """Report, as insertion-boundary, each insertion in the body of *document* of which an answer could create,
     change or complete a link reference definition (§15.7.3), unless the character rules report it (they are of its
@@ -159,14 +159,14 @@ def check_definition_hazards(
     declared = host if isinstance(host, dict) else {}
     budget = [BUDGET] if cache is None else cache.setdefault("hazards-budget", [BUDGET])
     for judged, locator, place in files:
-        path = place.path if place else ""
-        judgement = cache.get(("hazards", path)) if cache is not None else None
+        path, under = (place.path, place.headed) if place else ("", headed)
+        judgement = cache.get(("hazards", path, under)) if cache is not None else None
         if judgement is None:
             judgement = _judge_file(
-                judged, locator, template, markers if combined is None else None, declared, budget
+                judged, locator, template, markers if combined is None else None, declared, budget, headed=under
             )
             if cache is not None:
-                cache["hazards", path] = judgement
+                cache["hazards", path, under] = judgement
         first, hazards = judgement
         for hazard in hazards:
             line = None if first is None else first + hazard.line
@@ -181,7 +181,8 @@ def check_definition_hazards(
 
 
 def _judge_file(
-    document: Document, where: Locator | None, template: bool, markers: list | None, declared: dict, budget: list[int]
+    document: Document, where: Locator | None, template: bool, markers: list | None, declared: dict, budget: list[int],
+    *, headed: bool,
 ) -> tuple[int | None, list[Hazard]]:
     """The file line of the first line of the body, and the hazards of *document*'s body. The file is read as
     written, then as ``serialize`` writes it; where it cannot be read, or an exception comes of judging it, the
@@ -194,7 +195,7 @@ def _judge_file(
         try:
             return first, definition_hazards(
                 judged, lines, template=template, markers=markers if judged is document else None,
-                declared=declared, budget=budget, characters=True,
+                declared=declared, budget=budget, characters=True, headed=headed,
             )
         except Exception:  # noqa: BLE001
             try:
@@ -294,7 +295,7 @@ def _body(document: Document, where: Locator | None) -> tuple[list[str], int | N
 
 def definition_hazards(
     document: Document, lines: list[str], *, template: bool = True, markers: list | None = None,
-    declared: dict | None = None, budget: list[int] | None = None, characters: bool = False,
+    declared: dict | None = None, budget: list[int] | None = None, characters: bool = False, headed: bool = False,
 ) -> list[Hazard]:
     """The insertions in body *lines* of *document* that an answer could make part of a link reference
     definition, or change one by, in order of line. Nothing is read unless a line holds ``]:`` or a ``]`` that an
@@ -306,7 +307,7 @@ def definition_hazards(
     text = "\n".join(lines) + "\n" if lines else ""
     if "{{" not in text or ("]:" not in text and "]{{" not in text):
         return []
-    return _Assembler(document, text, template, markers, declared, budget).hazards(characters)
+    return _Assembler(document, text, template, markers, declared, budget, headed).hazards(characters)
 
 
 class _Assembler:
@@ -315,7 +316,7 @@ class _Assembler:
 
     def __init__(
         self, document: Document, text: str, template: bool, markers: list | None = None,
-        declared: dict | None = None, budget: list[int] | None = None,
+        declared: dict | None = None, budget: list[int] | None = None, headed: bool = False,
     ) -> None:
         # The assembler imports the validator, and so this module: imported when used.
         from .. import assembly
@@ -328,8 +329,9 @@ class _Assembler:
         # The layout that the parser made of the same lines, when the document has it, and its markers: not made again.
         layout = document.source_map.layout if document.source_map is not None else None
         self.source = assembly._read_body(
-            "", text, document, self.declared, template=template, layout=layout, markers=markers
+            "", text, document, self.declared, template=template, layout=layout, markers=markers, headed=headed
         )
+        self.headed = headed
         self.layout = layout or _layout(self.source.lines)
         # The blank lines in code and raw HTML, which separate nothing, and the lines of tables, which hold no definition.
         self.solid: set[int] = set()
@@ -749,7 +751,7 @@ class _Assembler:
         template has one then (``_mini``). A marker is in a marker position in a section, and not in the preamble
         (§5.7): a list item's ``{when=}`` there is text."""
         headings = self.source.headings
-        return bool(headings) and headings[0] <= start and start not in self.heading_starts
+        return (self.headed or bool(headings) and headings[0] <= start) and start not in self.heading_starts
 
     def _declaration(self, question: str) -> dict | None:
         """The declaration of decision question *question* as the mini template repeats it, or None."""
@@ -1178,7 +1180,7 @@ class BareMarkers:
 
 def check_bare_markers(
     document: Document, result: _Recorder, *, where: Locator | None, template: bool,
-    markers: list | None = None, combined: Combined | None = None, cache: dict | None = None,
+    markers: list | None = None, combined: Combined | None = None, cache: dict | None = None, headed: bool = False,
 ) -> None:
     """Report, as a Warning of this implementation's own (``BARE_MARKERS_RULE``), each line of the body that an
     empty phrase of its choices leaves as nothing but container markers (``> ``, ``- ``, ``2. ``), or empties so
@@ -1199,12 +1201,14 @@ def check_bare_markers(
     declared = host if isinstance(host, dict) else {}
     budget = [BARE_BUDGET] if cache is None else cache.setdefault("bare-budget", [BARE_BUDGET])
     for judged, locator, place in files:
-        path = place.path if place else ""
-        judgement = cache.get(("bare", path)) if cache is not None else None
+        path, under = (place.path, place.headed) if place else ("", headed)
+        judgement = cache.get(("bare", path, under)) if cache is not None else None
         if judgement is None:
-            judgement = _judge_bare(judged, locator, template, markers if combined is None else None, declared, budget)
+            judgement = _judge_bare(
+                judged, locator, template, markers if combined is None else None, declared, budget, headed=under
+            )
             if cache is not None:
-                cache["bare", path] = judgement
+                cache["bare", path, under] = judgement
         first, found = judgement
         for each in found:
             line = None if first is None else first + each.line
@@ -1222,7 +1226,7 @@ def check_bare_markers(
 
 def _judge_bare(
     document: Document, where: Locator | None, template: bool, markers: list | None, declared: dict,
-    budget: list[int],
+    budget: list[int], *, headed: bool,
 ) -> tuple[int | None, list[BareMarkers]]:
     """The file line of the first line of the body, and the lines of *document*'s body that ``check_bare_markers``
     reports. Nothing here raises: of a body that cannot be read so, nothing is reported (the check only advises)."""
@@ -1234,18 +1238,23 @@ def _judge_bare(
     if "{{choose" not in text:
         return first, []
     try:
-        return first, _bare_markers(judged, text, template, markers if judged is document else None, declared, budget)
+        return first, _bare_markers(
+            judged, text, template, markers if judged is document else None, declared, budget, headed=headed
+        )
     except Exception:  # noqa: BLE001
         return first, []
 
 
 def _bare_markers(
-    document: Document, text: str, template: bool, markers: list | None, declared: dict, budget: list[int]
+    document: Document, text: str, template: bool, markers: list | None, declared: dict, budget: list[int],
+    *, headed: bool,
 ) -> list[BareMarkers]:
     from .. import assembly  # the assembler imports the validator, and so this module
 
     layout = document.source_map.layout if document.source_map is not None else None
-    source = assembly._read_body("", text, document, declared, template=template, layout=layout, markers=markers)
+    source = assembly._read_body(
+        "", text, document, declared, template=template, layout=layout, markers=markers, headed=headed
+    )
     texts = list(source.lines)
     for unit in source.units:  # step 3: what the markers of the units leave on their lines
         if unit.marker:

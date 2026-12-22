@@ -246,7 +246,7 @@ def test_the_body_is_read_once_and_with_the_layout_and_the_markers_the_parser_an
     real_find = assembly.find_markers
     monkeypatch.setattr(
         assembly, "find_markers",
-        lambda document, *args: found.append(sum(len(s.blocks) for s in document.sections)) or real_find(document, *args),
+        lambda document, *args, **mode: found.append(sum(len(s.blocks) for s in document.sections)) or real_find(document, *args, **mode),
     )
     large = []
 

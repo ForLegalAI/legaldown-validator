@@ -12,7 +12,7 @@ from __future__ import annotations
 import posixpath
 import re
 from bisect import bisect_right
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Container, Iterator
 from dataclasses import dataclass, field
 from itertools import accumulate
 from typing import Any
@@ -223,7 +223,8 @@ def iter_include_paragraphs(
 
 
 def find_markers(
-    document: Document, lex_fragment: Callable[[str], Lexed] = lex, *, where: Locator | None = None
+    document: Document, lex_fragment: Callable[[str], Lexed] = lex, *, where: Locator | None = None,
+    headed: Container[int] = (),
 ) -> list[FoundMarker]:
     """Every marker and look-alike in the document's body text, outside code,
     comments, directives, and escapes (§11.4), with its place: placed or not.
@@ -232,6 +233,8 @@ def find_markers(
     *lex_fragment* reads a text's directives; by default, the package lexer.
     *where*: a ``Locator`` of *document* the caller already has, to read the
     markers' ``span`` with; else one is built for the first marker.
+    *headed*: the blocks before the first heading that are read as a section's, where a marker has its place all the
+    same: those of a file that stands under a heading where it is used (``Instance.headed``).
     """
     # Imported here, as in core.py: definitions -> validator.helpers ->
     # validator/__init__ -> core -> units would otherwise be a cycle.
@@ -240,6 +243,7 @@ def find_markers(
     found: list[FoundMarker] = []
     # Built for the first marker, when the caller gave none: most blocks hold none.
     for section, block_index, block in document.iter_indexed_blocks():
+        preamble = section is None and block_index not in headed
         for fragment_index, (fragment, position) in enumerate(block_fragments(block)):
             if "{" not in fragment or ("#" not in fragment and "when=" not in fragment):
                 continue
@@ -259,7 +263,7 @@ def find_markers(
                     and is_include_only(fragment[:m.start()], lexed.directives)
                 )
                 template_only = bool(
-                    section is None
+                    preamble
                     and at_end
                     and block.kind in PARAGRAPH_KINDS
                     and marker
@@ -271,13 +275,13 @@ def find_markers(
                     misplaced = _NOT_A_MARKER
                 elif not at_end:
                     misplaced = _ANYWHERE
-                elif section is None and marker.identifier and not include_only:
+                elif preamble and marker.identifier and not include_only:
                     misplaced = _PREAMBLE_ANCHOR
                 elif template_only:
                     misplaced = _PREAMBLE_CONDITION
-                elif section is None and block.kind in LIST_KINDS and marker.condition:
+                elif preamble and block.kind in LIST_KINDS and marker.condition:
                     misplaced = _PREAMBLE_ITEM
-                elif section is None and not include_only:
+                elif preamble and not include_only:
                     misplaced = _ANYWHERE
                 else:
                     misplaced = ""
@@ -303,6 +307,11 @@ def own_presence(text: str, questions: Any) -> Presence:
         return ALWAYS
     condition: Condition = parse_condition(text)  # valid: never None
     return frozenset({condition})
+
+
+def opening_blocks(document: Document) -> range:
+    """The blocks of *document* before its first heading, as ``find_markers`` takes them for *headed*."""
+    return range(len(document.preamble))
 
 
 class Units:

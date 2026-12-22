@@ -585,6 +585,7 @@ def check_template_body(
     markers: list | None = None,
     combined: Any = None,
     cache: dict | None = None,
+    headed: bool = False,
 ) -> BodyScan:
     """Report what §16.12 checks in the body of a document: drafting notes
     (drafting-note-unrecognized, drafting-note-def), a blank or choice in a
@@ -698,12 +699,12 @@ def check_template_body(
     if boundaries:
         check_definition_hazards(
             document, result, where=where, template=template, markers=markers,
-            combined=combined, cache=cache,
+            combined=combined, cache=cache, headed=headed,
         )
         if template:
             check_bare_markers(
                 document, result, where=where, template=template, markers=markers,
-                combined=combined, cache=cache,
+                combined=combined, cache=cache, headed=headed,
             )
     if template:
         _check_fragments(document, [(i.path, i.line) for i in includes if i.path and not i.in_note], result, where)

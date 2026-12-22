@@ -126,7 +126,15 @@ from .templates import (
     check_template_body,
     question_type,
 )
-from .units import FoundMarker, Units, find_markers, iter_include_paragraphs, marker_matches, own_presence
+from .units import (
+    FoundMarker,
+    Units,
+    find_markers,
+    iter_include_paragraphs,
+    marker_matches,
+    opening_blocks,
+    own_presence,
+)
 
 if TYPE_CHECKING:
     from ..definitions import DefinitionRef
@@ -977,8 +985,8 @@ def _check_never_true(
                 line=where.heading(index),
             )
     for found in markers:
-        if found.misplaced or found.section is None:
-            continue  # literal text, or a preamble paragraph (no enclosing section)
+        if found.misplaced:
+            continue  # literal text, or a preamble paragraph (nothing encloses it)
         if not units.own(found.section, found.block, found.fragment):
             continue
         if satisfiable(
@@ -1580,7 +1588,11 @@ def _pass(
     # ── Templates and the presence of units (§15.1, §15.3) ──
     # Markers are found first: only a template gives a preamble paragraph's
     # condition its place (§5.7).
-    markers = find_markers(document, lex_fragment, where=where) if combined is None else combined.markers()
+    # A file validated as an attachment's stands under the attachment's heading (``Instance.headed``).
+    headed = mode.fragment and mode.kind == "attachment"
+    markers = find_markers(
+        document, lex_fragment, where=where, headed=opening_blocks(document) if headed else ()
+    ) if combined is None else combined.markers()
     if combined is not None:
         template = combined.template  # the document's own: §15.1, as the assembler decides it
     else:
@@ -2097,6 +2109,8 @@ def _pass(
                 f"reference target. Anchor a heading inside the fragment (§12.2).",
                 line=marker_line(found),
             )
+    #: The anchors in no section of the document (``Instance.headed``): a {{ref:}} may name them too.
+    sectionless: set[str] = set()
     for found in placed_anchors:
         anchor_id = found.marker.identifier
         presence = units.presence(found.section, found.block, found.fragment)
@@ -2118,7 +2132,10 @@ def _pass(
             )
         else:
             free_identifier.declare(anchor_id, presence)
-            result.index.section_lookup.setdefault(anchor_id, result.index.sections[found.section])
+            if found.section is None:  # before the first heading of the document, in an attachment file
+                sectionless.add(anchor_id)
+            else:
+                result.index.section_lookup.setdefault(anchor_id, result.index.sections[found.section])
 
     # ── Definitions (§7) ──
     # The mandatory, first-positioned Definitions section is gone (§7.2). A
@@ -2712,7 +2729,7 @@ def _pass(
                                 line=line, depends=Depends.FRONTMATTER,
                             )
         for target, line in ref_targets:
-            if target in result.index.section_lookup:
+            if target in result.index.section_lookup or target in sectionless:
                 continue
             if target in attachment_ids:
                 # §5.6: attachments live in the anchor namespace but are
@@ -2922,7 +2939,7 @@ def _pass(
     )
     body = check_template_body(
         document, lex_fragment, result, template=template, where=where, markers=markers, combined=combined,
-        cache=imports,
+        cache=imports, headed=headed,
     )
     def text_checks() -> None:
         _check_raw_html(document, lex_fragment, result, where)

@@ -1008,6 +1008,11 @@ reads it by) at the line in it:
 
 Decisions the specification leaves open:
 
+- **The opening of a fragment.** What a fragment holds before its first heading is text of the section that its
+  include is in, so a condition there, on a list item or with an identifier too, is one of a section (§5.7) and
+  `template-fragment-invalid`. In a fragment the preamble includes, such a marker is text, as it is in the
+  preamble (§4.4). A document that is no template decides no
+  condition: assembly takes its marker out, and leaves what is text.
 - **A path already judged is judged once.** An include path that file reference checks reported
   (`path-not-relative`, an absolute path or one with a URI scheme; `path-outside-root`, given a
   `document_root`) draws that finding alone: it is not also `include-file-missing` or
@@ -1152,8 +1157,8 @@ Decisions the specification leaves open:
     preamble are read over the **combined structure**, exactly as a splice of the text would read them (§12.2): a
     fragment's first paragraph, spliced into a section, is a paragraph of that section and may carry an anchor
     (`A clause. {#clause}`), and the blocks of the document after a fragment that has headings are in its last
-    section, those of a preamble too. Only the presence of a unit (§15.3) is its own file's (a section extends
-    to the end of its file). Link reference definitions are document-wide, the first one winning, as
+    section, those of a preamble too. The one exception is the opening of an attachment file (below). Only the
+    presence of a unit (§15.3) is its own file's (a section extends to the end of its file). Link reference definitions are document-wide, the first one winning, as
     CommonMark says.
   - *Where a finding is.* Each part of the combined document is located in its own file: `Diagnostic.file` is
     the fragment's path and `line` its line in it (the document's own lines are the document's). A fragment
@@ -1278,7 +1283,13 @@ Decisions the specification leaves open:
     `attachment-anchor-duplicate` (§16.10), at the later heading in the attachment's file: the combined document's
     `anchor-duplicate`, named for the place of the later heading, since an attachment is always after the body and
     the files before it (alternatives, by their `when`, are none). An attachment's presence is its entry's
-    `when` (§15.3), as a fragment's is its include's. An attachment file is spliced when it was read and is a
+    `when` (§15.3), as a fragment's is its include's. What an attachment file holds before its first heading, its
+    *opening*, is text of a section wherever the file lands, also when no heading is above it in the combined
+    document (`Instance.headed`): an attachment stands under a heading made of its `title` (§12.4), which is no
+    preamble (§4.4) and is there whatever headings above it the answers remove. A list item there may so carry a
+    condition, and a paragraph an identifier, as in any section (§5.7); the assembler decides them as it does in a
+    section, and `validate(fragment=True, fragment_kind="attachment")` reads them so. The specification does not say
+    where a marker has its place in an opening. An attachment file is spliced when it was read and is a
     fragment in the sense of §12.2; its shape is checked of the file as it is (`attachment-has-frontmatter` at the
     first key, `attachment-has-h1` at each level-1 heading, once for each file however often it is attached, and not
     for a file that is also an include, which is `include-has-*`'s), and a file that has either is not spliced. The
