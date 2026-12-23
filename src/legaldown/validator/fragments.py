@@ -37,7 +37,7 @@ from .helpers import legaldown_attachments
 from .patterns import FILE_SPELLING_DUPLICATE_RULE, IDENTIFIER_RE, LEGALDOWN_EXTENSIONS, MAX_SECTION_LEVEL
 from .result import Line, _Recorder
 from .templates import BodyScan, IncludeDirective, check_template_body
-from .units import FoundMarker, Units, find_markers, include_key, iter_include_paragraphs
+from .units import FoundMarker, Units, find_markers, include_key, iter_include_paragraphs, opening_blocks
 
 #: How a file is used by the document that names it: an include fragment
 #: (``{{include:}}``, §12.2) or a LegalDown attachment file (``attachments[].file``,
@@ -361,6 +361,7 @@ def fragment_findings(
     template: bool,
     shape: bool = True,
     lex_fragment: Callable[[str], Lexed] | None = None,
+    headed: bool = False,
 ) -> list[Finding]:
     """The findings on a file read for a document: its shape (``shape_findings``)
     unless *shape* is False, and, when the document is a *template*, what §15.3
@@ -368,7 +369,8 @@ def fragment_findings(
     not in a template beyond its shape: its nested includes are allowed (§12.2)
     and followed by ``check_includes``, not here. Nor is anything the file's own body draws in
     ``validate(fragment=True)`` (``insertion-boundary`` and the like): this is a
-    check of what the file may hold, not a validation of it."""
+    check of what the file may hold, not a validation of it. *headed*: the file is included in a section
+    (``Instance.headed``)."""
     document = fragment.document
     found = shape_findings(document, fragment.where, kind) if shape else []
     lex_fragment = lex_fragment or cache(lex)  # each text lexed once for the scan and the markers
@@ -381,7 +383,8 @@ def fragment_findings(
             document, lex_fragment, _Recorder(), template=False, where=fragment.where, boundaries=False
         )
         found += content_findings(
-            document, fragment.where, scan, find_markers(document, lex_fragment, where=fragment.where), kind
+            document, fragment.where, scan,
+            find_markers(document, lex_fragment, where=fragment.where, headed=opening_blocks(document) if headed else ()), kind,
         )
     return found
 
@@ -915,12 +918,12 @@ class _Walk:
         #: include paths of an attachment file left out of it (``attach``, ``Combined.kept``).
         self.kept: list[Any] = []
 
-    def shape(self, fragment: FragmentFile) -> None:
-        """The findings on *fragment* as a file, once however often it is included, and not for a file already
+    def shape(self, fragment: FragmentFile, *, headed: bool) -> None:
+        """The findings on *fragment*, included in a section or not (*headed*), as a file, once however often it is included, and not for a file already
         checked as an attachment file (``attachment_keys``): its shape is one finding, whatever uses it."""
         if fragment.path not in self._findings and self._files.key(fragment.path) not in self.attachment_keys:
             self._findings[fragment.path] = fragment_findings(
-                fragment, kind="include", template=self._template, lex_fragment=self._lex_fragment
+                fragment, kind="include", template=self._template, lex_fragment=self._lex_fragment, headed=headed
             )
             for finding in self._findings[fragment.path]:
                 self._result.error(finding.rule, finding.message, line=finding.line, file=fragment.path)
@@ -1020,7 +1023,7 @@ class _Walk:
                 "unreadable",
             )
             return None
-        self.shape(target)
+        self.shape(target, headed=include.section is not None)  # (in a template, an include of the document's)
         if not target.spliceable:  # a file that is not a fragment is reported, not spliced
             if self._files.key(target.path) not in self.attachment_keys:  # (an attachment file's are at its entry)
                 self.met_at.setdefault(target.path, (file, _line(include.line)))

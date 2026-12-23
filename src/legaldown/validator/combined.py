@@ -73,7 +73,9 @@ class Instance:
     they are spliced. *parent* is the place holding the include paragraph and *at* its (section, block) in
     the file of *parent*; they give the presence of the include (§15.3), which the whole fragment has. An
     attachment file (§12.4) has no *parent*: *attachment* is its entry in ``metadata.attachments``, whose ``when``
-    is its presence."""
+    is its presence. *headed*: the file stands under a heading, so that what is before its own first one is text of a
+    section and not of the preamble (§5.7): a fragment included in a section, and every attachment file, whose heading
+    is made of its ``title`` (§12.4) and is there whatever the answers remove."""
     number: int
     path: str
     document: Document
@@ -81,6 +83,7 @@ class Instance:
     parent: Instance | None = None
     at: tuple[int | None, int] = (None, 0)
     attachment: int | None = None
+    headed: bool = False
 
     def spot(self, line: int | None) -> int | None:
         """*line* of this file, as a diagnostic names it: the file goes with a line of a fragment."""
@@ -166,10 +169,12 @@ class Combined:
 
     def markers(self) -> list[FoundMarker]:
         """The markers of the combined document (``find_markers``): read over its structure, as a splice of the
-        text would be (§12.2). Each is also kept as the file it is in has it, at its own section and block
-        (``local_markers``), for the presence of the units there."""
+        text would be (§12.2), but for a file that is under a heading of its own (``Instance.headed``). Each is also
+        kept as the file it is in has it, at its own section and block (``local_markers``), for the presence of the
+        units there."""
         if self._markers is None:
-            self._markers = find_markers(self.document, self.lex_fragment)
+            headed = {index for index, (place, _section, _block) in enumerate(self.block_origin[0]) if place.headed}
+            self._markers = find_markers(self.document, self.lex_fragment, headed=headed)
             for marker in self._markers:
                 place, section, block = self.of_block(marker.section, marker.block)
                 self._local.setdefault(place, []).append(replace(marker, section=section, block=block))
@@ -258,7 +263,8 @@ def weave(
                 origin.append((place, section, index))
                 if (followed := plan.children.get((section, index))) is not None:
                     fragment, child = followed
-                    taken = Instance(len(instances), fragment.path, fragment.document, fragment.where, place, (section, index))
+                    taken = Instance(len(instances), fragment.path, fragment.document, fragment.where, place, (section, index),
+                                     headed=place.headed or section is not None)
                     instances.append(taken)
                     splice(taken, child)
 
@@ -266,7 +272,8 @@ def weave(
     instances.append(host)
     splice(host, plan)
     for index, fragment, followed in attachments:  # the last section of the body takes the first one's preamble
-        taken = Instance(len(instances), fragment.path, fragment.document, fragment.where, attachment=index)
+        taken = Instance(len(instances), fragment.path, fragment.document, fragment.where, attachment=index,
+                         headed=True)
         instances.append(taken)
         splice(taken, followed)
     return Combined(

@@ -120,7 +120,7 @@ from .validator.templates import (
     is_drafting_note,
     question_type,
 )
-from .validator.units import block_include, find_markers, include_key, own_presence
+from .validator.units import block_include, find_markers, include_key, opening_blocks, own_presence
 
 __all__ = [
     "frontmatter_diagnostic",
@@ -520,6 +520,7 @@ class _Source:
     newline: str = "\n"
     malformed: list[Directive] = field(default_factory=list)  # placeholders and choices
     headings: list[int] = field(default_factory=list)  # the line of each section's heading
+    headed: bool = False  # whether the file stands under a heading where it is used (``_read_body``)
 
 
 def _unix(text: str) -> tuple[str, str]:
@@ -541,16 +542,20 @@ def _test(condition: str, questions: Any) -> Condition | None:
 
 def _read_body(
     path: str, body: str, document: Document, questions: Any, *, template: bool,
-    layout: _Layout | None = None, markers: list | None = None,
+    layout: _Layout | None = None, markers: list | None = None, headed: bool = False,
 ) -> _Source:
     """The body *body* of *document*. A caller that has them gives the *layout* the parser made of the body's
-    lines and the document's ``find_markers``, which are not made again."""
+    lines and the document's ``find_markers``, which are not made again. *headed*: the file stands under a heading where
+    it is used (``combined.Instance.headed``), so a condition before its own first one is decided as in a section."""
     lines = body.split("\n")
     if lines[-1] == "":
         lines.pop()  # the last line's ending, not a line -- as parse reads it
     layout = layout or _layout(lines)
     found: dict[tuple[int | None, int], list] = {}
-    for marker in find_markers(document, cache(lex)) if markers is None else markers:
+    found_markers = markers if markers is not None else find_markers(
+        document, cache(lex), headed=opening_blocks(document) if headed else ()
+    )
+    for marker in found_markers:
         if marker.placed(template) and marker.marker is not None:
             found.setdefault((marker.section, marker.block), []).append(marker)
     source = _Source(path, lines, _section_units(layout, document, lines, questions), set(), [], [])
@@ -952,6 +957,7 @@ class _Fragments:
         self._unreadable: set[str] = set()  # reported once, however often it is referenced
         self._placed: dict[str, dict[int | None, list[tuple[int, _Include]]]] = {}
         self._attached: set[str] = set()  # the attachment files already checked as such
+        self._headed: set[str] = set()  # the files that stand under a heading in one of their places
         self._cyclic: dict[int, _Include] = {}  # the includes that closed a cycle, in any chain they were met in
         self._budget = IncludeBudget()
         self._met: set[tuple[str, int]] = set()  # the includes (file, number) already judged
@@ -967,10 +973,13 @@ class _Fragments:
 
     def read(
         self, path: str, kind: FragmentKind, file: str = "", line: int | None = None, report: bool = True,
-        named: str = "",
+        named: str = "", *, headed: bool,
     ) -> _Source | None:
         """The file at *path*, a path a loader may be asked for, read once. If there is none, it is *refused*
-        (as *named*, by default *path*, in *file* at *line*) when *report*; if its frontmatter cannot be read, once."""
+        (as *named*, by default *path*, in *file* at *line*) when *report*; if its frontmatter cannot be read, once.
+        *headed*: it stands under a heading there (``_read_body``)."""
+        if headed:
+            self._headed.add(path)
         if path in self._read:
             return self._read[path][0]
         if path in self._unreadable:
@@ -992,10 +1001,11 @@ class _Fragments:
             return None
         text, newline = _unix(read.text)
         _front, body = _split(text, document)
-        source = _read_body(path, body, document, self._declared, template=self._template)
+        source = _read_body(path, body, document, self._declared, template=self._template, headed=headed)
+        source.headed = headed
         source.newline = newline
         self._read[path] = source, read  # (the file as ``Files`` knows it: by the spelling it was first met by)
-        self.problems += _file_problems(read, kind, self._template, path)
+        self.problems += _file_problems(read, kind, self._template, path, headed=headed)
         if kind == "attachment":
             self._attached.add(path)  # its checks as an attachment file are made (``attach``)
         return source
@@ -1030,6 +1040,7 @@ class _Fragments:
         read as one: an include in it is not assembled (``_attachment_includes``), once however often it is
         attached. (The rest of what is checked of a file is the same for both, or was found by the first.)"""
         assert path in self._read, path
+        self._headed.add(path)
         if path not in self._attached and not self._template:
             self._attached.add(path)
             self.problems += _attachment_includes(self._read[path][1], cache(lex), path)
@@ -1064,9 +1075,27 @@ class _Fragments:
         for include in self._cyclic.values():
             include.target = ""
         self.subs = {path: source for path, (source, _fragment) in self._read.items()}
+        self._read_under_headings()
         # An include that closed a cycle in another chain than the one it was followed in has no target now,
         # and is not the last of its file.
         self.last = {relative: include for relative, include in self._met_includes if include.target}
+
+    def _read_under_headings(self) -> None:
+        """Read the units again of each file that was first met in the preamble and stands under a heading in another
+        place: it is written once, and a condition that is text in one place is none in the other."""
+        left = [path for path in self._headed if path in self.subs]
+        while left:
+            source = self.subs[left.pop()]
+            for include in source.includes:  # (those in a section are in the set already)
+                if include.target in self.subs and include.target not in self._headed:
+                    self._headed.add(include.target)
+                    left.append(include.target)
+            if not source.headed:
+                source.headed = True
+                source.units = _read_body(
+                    source.path, "".join(line + "\n" for line in source.lines), self._read[source.path][1].document, self._declared,
+                    template=self._template, headed=True,
+                ).units
 
     def spliceable(self, path: str) -> bool:
         """Whether the file at *path*, which was read, is a fragment in the sense of §12.2 (``FragmentFile.spliceable``):
@@ -1149,7 +1178,8 @@ class _Fragments:
             return
         relative = self.respelled(relative, include.written, file, line, report=first)
         self.meet(relative, include)
-        target = self.read(relative, "include", file, line, report=first, named=include.written)
+        target = self.read(relative, "include", file, line, report=first, named=include.written,
+                           headed=owner.headed or include.section is not None)
         if target is not None and self.spliceable(relative):
             self.expand(target, extend(self._files, chain, relative))
 
@@ -1186,7 +1216,8 @@ def _read_files(main: _Source, front: _Frontmatter | None, load_file: LoadFile |
             continue
         relative = reading.respelled(relative, include.written, "", line)
         reading.meet(relative, include)
-        source = reading.read(relative, "include", line=line, named=include.written)
+        source = reading.read(relative, "include", line=line, named=include.written,
+                              headed=include.section is not None)
         if source is not None and not template and reading.spliceable(relative):
             reading.expand(source, extend(files, EMPTY_CHAIN, relative))
     # Another path to a file already named is refused (#123), judged of each LegalDown attachment entry as the
@@ -1209,7 +1240,8 @@ def _read_files(main: _Source, front: _Frontmatter | None, load_file: LoadFile |
         elif relative in reading:
             reading.attach(relative)  # also an include fragment: read as one, and still an attachment file
         else:
-            reading.read(relative, "attachment", named=item.file)  # (by its entry's path, normalized, if refused)
+            # (by its entry's path, normalized, if refused)
+            reading.read(relative, "attachment", named=item.file, headed=True)
     reading.finish()
     return reading.subs, reading.last, problems
 
@@ -1223,7 +1255,7 @@ def _respelled_diagnostic(written: str, first: str, file: str, line: int | None)
     )
 
 
-def _file_problems(fragment: FragmentFile, kind: FragmentKind, template: bool, path: str) -> list[Diagnostic]:
+def _file_problems(fragment: FragmentFile, kind: FragmentKind, template: bool, path: str, *, headed: bool) -> list[Diagnostic]:
     """The Full checks on a loaded file (§16.10, §16.11, §16.12) that the
     assembled output depends on; the file is read here, so they are made
     here rather than left to a validator that may not read it. They are the
@@ -1239,7 +1271,7 @@ def _file_problems(fragment: FragmentFile, kind: FragmentKind, template: bool, p
             else f"{finding.message} The template is not assembled.",
             line=finding.line, file=path,
         )
-        for finding in fragment_findings(fragment, kind=kind, template=template, lex_fragment=lexed)
+        for finding in fragment_findings(fragment, kind=kind, template=template, lex_fragment=lexed, headed=headed)
     ]
     # Outside a template an include in an include fragment is followed (``_Fragments``, §12.2), but an
     # attachment file is not one: assembly does not assemble an include in it, and refuses. In a template
