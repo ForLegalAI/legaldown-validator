@@ -271,7 +271,7 @@ integrations, and dashboards:
 ```json
 {
   "legaldown_spec": "0.2",
-  "validator_version": "0.6.0",
+  "validator_version": "0.6.1",
   "diagnostics": [
     {
       "file": "contract.lgd",
