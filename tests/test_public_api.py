@@ -7,6 +7,7 @@ import dataclasses
 import inspect
 import json
 import os
+import re
 import warnings
 from pathlib import Path
 
@@ -554,3 +555,14 @@ def test_a_symbolic_link_inside_the_directory_to_a_file_outside_it_is_not_read(t
     (base / "inside.lgd").write_text("fine", encoding="utf-8")
     (base / "alias.lgd").symlink_to(base / "inside.lgd")
     assert load_file("alias.lgd") == "fine"  # a link that stays within is read
+
+
+def test_the_publish_workflow_s_check_of_the_wheel_runs():
+    """CI does not run that workflow: a name it uses that is gone would stop a release only once it is published."""
+    workflow = Path(__file__).parents[1] / ".github" / "workflows" / "publish.yml"
+    if not workflow.is_file():
+        pytest.skip("not in a checkout of the repository")
+    codes = re.findall(r'/bin/python -c "([^"]+)"', workflow.read_text(encoding="utf-8"))
+    assert codes
+    for code in codes:
+        exec(code, {})
