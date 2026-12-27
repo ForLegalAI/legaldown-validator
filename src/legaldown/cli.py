@@ -364,6 +364,17 @@ def _save_answers(path: Path, answers: dict) -> str | None:
     return None
 
 
+def _is_answers_file(path: Path) -> bool:
+    """Whether the file at *path* may be replaced by the answers: it holds some, or nothing is there yet."""
+    if not path.is_file():
+        return True  # (a folder cannot be written: that is an error of its own)
+    try:
+        load_answers(path)
+    except (OSError, AnswersError):
+        return False
+    return not is_legaldown(path.name)
+
+
 def _same_file(first: Path, second: Path) -> bool:
     """Whether the two paths are one file: the same path once resolved, or a link, symbolic or
     hard, to it. Stricter than ``file_identity`` on purpose: it guards a file from being
@@ -426,7 +437,11 @@ def _assemble(args: argparse.Namespace, state: dict[str, Any]) -> int:
         if unusable is not None:
             _print_diagnostics([unusable], args)
         return EXIT_DIAGNOSTICS
-    if saved is not None and (named := template._names(saved)) is not None:
+    named = template._names(saved) if saved is not None else None
+    if saved is not None and named is None and not _is_answers_file(saved):
+        print(f"error: --save-answers names {saved}, which is there and is no answers file; it would be overwritten", file=sys.stderr)
+        return EXIT_ERROR
+    if named is not None:
         print(f"error: --save-answers names '{named}', a file of the template; it would be overwritten", file=sys.stderr)
         return EXIT_ERROR
     state["answers"] = answers  # (to be saved from here on, whatever happens)
@@ -490,6 +505,8 @@ def _assemble(args: argparse.Namespace, state: dict[str, Any]) -> int:
             problem = f"{relative} would overwrite '{named}', a file of the template"
         elif problem is None and target is not None and args.save_answers and _same_file(target, Path(args.save_answers)):
             problem = f"--save-answers names {relative}, which assembly writes"
+        elif problem is None and target is not None and args.answers and _same_file(target, Path(args.answers)):
+            problem = f"{relative} would overwrite the answers"
     if problem is not None:
         print(f"error: {problem}; nothing was written", file=sys.stderr)
         return EXIT_ERROR

@@ -20,8 +20,7 @@ def read_document(check: Check, main: Part, *, template: bool | None = None) -> 
     metadata = main.file.document.metadata
     front = main.file.frontmatter
     readable = front is not None and front.error is None
-    if readable and isinstance(metadata.questions, dict):
-        check.questions = Questions(metadata.questions)
+    check.questions = Questions(metadata.questions if readable else None, known=check.questions_known)
     declared = front.root.get("legaldown") if readable and front is not None else None
     if declared is not None and declared.kind == "text":
         check.newer_version = is_newer(declared.text)

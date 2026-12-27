@@ -47,9 +47,9 @@ from .parser import (
     LIST_ITEM_RE,
     RULE_RE,
     _expand_prefix,
-    _is_lazy_line,
     _paragraph_end,
     _parse_table,
+    _read_quote,
     is_drafting_note,
 )
 
@@ -361,10 +361,13 @@ def _render_block(block: Block, *, in_item: bool = False) -> str:
         # is written as ">".
         lines = block.text.split("\n")
         written = [">" if is_blank(line) else f"> {_expand_prefix(line)}" for line in lines]
-        for number, line in enumerate(lines[1:], 1):
-            # A clause directly under a drafting note stays outside its ``>``, where the validator finds it.
-            if line in block.lazy_lines and is_drafting_note(block) and _is_lazy_line(line) and not is_blank(lines[number - 1]):
-                written[number] = line
+        if block.lazy_lines and is_drafting_note(block):
+            # A clause directly under a drafting note stays outside its ``>``, where the validator finds it;
+            # not where the note would be read as another (its text was changed in code).
+            lazy = set(block.lazy_lines)
+            as_read = [line if number in lazy else quoted for number, (line, quoted) in enumerate(zip(lines, written, strict=True))]
+            if _read_quote(as_read, 0)[:2] == _read_quote(written, 0)[:2]:
+                written = as_read
         return "\n".join(written)
     if block.kind == "table":
         # GFM needs a header row; a table built without one gets empty
@@ -705,7 +708,7 @@ def serialize(document: Document) -> str:
     parts: list[str] = []
     if not bare:
         # Never folded: a directive in a value stands on one line (§3.10).
-        frontmatter = write_yaml(payload).strip()
+        frontmatter = write_yaml(payload).strip("\n")
         parts = ["---", frontmatter, "---"]
     preamble = _render_blocks(document.preamble, last=not document.sections)
     if bare and preamble[1:2] and preamble[1].split("\n", 1)[0] == "---":

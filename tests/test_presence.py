@@ -82,3 +82,26 @@ def test_alternatives_are_found_as_by_comparing_each_with_every_other(seed):
             assert places.together(presence, but=presence) == next((each for each in both if each != presence), None)
             assert set(both) <= set(places.beside(presence))
             assert _QUESTIONS.safe(places, presence) == _QUESTIONS.safe(distinct, presence)
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_what_is_said_of_questions_that_are_not_known_holds_for_every_declaration(seed):
+    """Where nothing says what is declared, a collision is found only where every declaration makes it one."""
+    unknown, rng = Questions(known=False), random.Random(seed)
+    declared = [Questions({
+        "a": {"type": "boolean"}, "b": {"type": "boolean"},
+        **{q: {"type": "choice", "choices": dict.fromkeys(("x", "y", "z", *more), "L")} for q in "cd"},
+    }) for more in ((), ("w",))]
+    found = set()
+    for _ in range(500):
+        one, other = _presence(rng, 2), _presence(rng, 2)
+        together = unknown.together(one, other)
+        used = {each.value for each in one | other if each.question in "cd"}
+        every = [*declared, *(
+            Questions({**declared[0].entries, **{q: {"type": "choice", "choices": dict.fromkeys(two, "L")} for q in "cd"}})
+            for two in (("x", "y"), ("y", "z"), ("x", "z")) if used <= set(two)
+        )]
+        assert not together or all(each.together(one, other) for each in every), (one, other)
+        assert unknown.safe([one], other) or not one | other
+        found.add(together)
+    assert found == {True, False}

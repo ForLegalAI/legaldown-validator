@@ -27,7 +27,7 @@ def build_index(check: Check, combined: CombinedCheck) -> DocumentIndex:
     index.party_lookup.update(metadata.parties or {})
     for entry in metadata.attachments:
         if "id" in entry.texts:
-            shown = [value.text for key in ("number", "title") if (value := entry.value.get(key)) is not None and not value.empty]
+            shown = [value.text.strip() for key in ("number", "title") if (value := entry.value.get(key)) is not None and value.kind == "text" and value.text.strip()]
             index.attachment_lookup.setdefault(entry.texts["id"], shown[0] if shown else entry.texts["id"])
     for name, places in combined.blanks.items():
         used = [place for place in places if not place.in_note]

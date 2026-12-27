@@ -12,6 +12,7 @@ from ..identifiers import is_identifier
 from ..languages import ISO_639_1_CODES
 from ..specification import SPEC_VERSION, parse_version
 from ..values import (
+    DURATION_UNITS,
     KNOWN_CURRENCIES,
     VALID_DURATION_UNITS,
     duration_problem,
@@ -548,7 +549,11 @@ class QuestionsCheck:
             self._invalid(line, "a default is a text, as an answer is")
             return
         if kind in ("money", "duration") and is_number(default.text) and not uses and self.check.fragments_unread:
-            return  # a placeholder in an unread file may fix the currency or unit (§17.2)
+            # A placeholder in an unread file may fix the currency or unit (§17.2).
+            problems = [answer_problem(default.text, kind, (), unit) for unit in (DURATION_UNITS if kind == "duration" else ("EUR",))]
+            if all(problems):
+                self._invalid(line, f"the default '{default.text}' is no answer to a {kind} question: {problems[-1]}")
+            return
         fixed = {found for directive, _kind in uses if (found := fixed_by(directive, kind))}
         every = bool(uses) and all(fixed_by(directive, kind) for directive, _kind in uses)
         problem = answer_problem(default.text, kind, choices, next(iter(fixed)) if every and len(fixed) == 1 else "")

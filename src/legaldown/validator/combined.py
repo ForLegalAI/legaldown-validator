@@ -37,6 +37,8 @@ class CombinedCheck:
         self._judged: dict[tuple[str, str, Presence], bool] = {}
 
     def run(self) -> None:
+        if not self._files_known:
+            self.check.fragments_unread = True  # nor is a file read that the frontmatter would name (§3.1)
         self._sections()
         self._anchors()
         self._definitions()
@@ -194,9 +196,8 @@ class CombinedCheck:
             elif name == "party":
                 self._party(use)
 
-    @cached_property
-    def _attachments_known(self) -> bool:
-        """False when the frontmatter does not say which attachments there are (§3.1)."""
+    def _known_of_attachments(self, key: str) -> bool:
+        """False when the frontmatter does not say what each attachment has as its *key* (§3.1)."""
         if self.check.standalone:
             return True
         front = self.check.main.file.frontmatter
@@ -205,11 +206,18 @@ class CombinedCheck:
         value = None if front is None else front.root.get("attachments")
         return value is None or value.kind in ("none", "list") and all(
             item.kind == "map" and (
-                item.get("id") is None or item.get("id").kind in ("text", "none")  # type: ignore[union-attr]
-                and not self.metadata.has_blank(item.get("id"))
+                (found := item.get(key)) is None or found.kind in ("text", "none") and not self.metadata.has_blank(found)
             )
             for item in value.items
         )
+
+    @cached_property
+    def _attachments_known(self) -> bool:
+        return self._known_of_attachments("id")
+
+    @cached_property
+    def _files_known(self) -> bool:
+        return self._known_of_attachments("file")
 
     def _reference(
         self, use: Use, declared: dict[str, Alternatives], rule: str, what: str,
@@ -224,7 +232,7 @@ class CombinedCheck:
                 ))
             elif rule != "attach-undeclared" and is_identifier(value) and (
                 check.fragments_unread  # an unread file may declare it (§17.2)
-                or not self._attachments_known  # and so may a file that the frontmatter would name (§3.1)
+                or rule == "ref-broken" and not self._attachments_known  # (ref-targets-attachment, if it is one)
                 or rule == "term-undefined" and self._in_earlier_document(use)
             ):
                 pass
@@ -243,6 +251,10 @@ class CombinedCheck:
 
     def _safe(self, rule: str, identifier: str, declared: Alternatives, presence: Presence) -> bool:
         """``Questions.safe``, once for the references of one presence to one identifier."""
+        if not self.questions.satisfiable(presence):
+            return True
+        # Its conditions on questions that no declaration tests make no difference.
+        presence = frozenset(each for each in presence if each.question in declared.testing)
         key = (rule, identifier, presence)
         if key not in self._judged:
             self._judged[key] = self.questions.safe(declared, presence)

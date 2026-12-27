@@ -17,6 +17,7 @@ import re
 from bisect import bisect_right
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from itertools import chain, islice
 from typing import Any, Literal
 
 import yaml
@@ -225,7 +226,7 @@ class _Loader(yaml.BaseLoader):
         self.allow_simple_key = True
         breaks = 0
         while not self._document_ends():
-            if self.peek() == " " or self.peek() == "\t" and (self.column >= indent or self._rest_is_blank()):
+            if self.peek() == " " or self.peek() == "\t" and self.column >= indent:
                 self.forward()
             elif self.peek() == "\n":
                 self.scan_line_break()
@@ -239,13 +240,17 @@ class _Loader(yaml.BaseLoader):
 NO_LINE_ENDS = "\x85\u2028\u2029"
 
 
+_ESCAPED_RE = re.compile(r"\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8}))")
+
+
 def _stand_ins(text: str) -> dict[int, str]:
-    """For each of ``NO_LINE_ENDS`` a character that *text* does not hold, written out or as an escape."""
+    """For each of ``NO_LINE_ENDS`` a character for private use that *text* does not hold, written out or
+    as an escape; none when it needs none, or holds all of them."""
     if not any(char in text for char in NO_LINE_ENDS):
         return {}
-    lowered = text.lower()
-    free = (chr(code) for code in range(0xE000, 0xF900) if chr(code) not in text and f"{code:x}" not in lowered)
-    return {ord(char): next(free) for char in NO_LINE_ENDS}
+    used = {ord(char) for char in set(text)} | {int(short or long, 16) for short, long in _ESCAPED_RE.findall(text)}
+    free = (chr(code) for code in chain(range(0xE000, 0xF900), range(0xF0000, 0xFFFFE), range(0x100000, 0x10FFFE)) if code not in used)
+    return dict(zip(map(ord, NO_LINE_ENDS), islice(free, len(NO_LINE_ENDS)), strict=False))
 
 
 class _Reader:

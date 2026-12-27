@@ -50,9 +50,12 @@ def parse_condition(text: str) -> Condition | None:
 
 
 class Questions:
-    """The questions a document declares (§T2), from ``Metadata.questions``."""
+    """The questions a document declares (§T2), from ``Metadata.questions``. *known*: False when the
+    frontmatter does not say which there are (§3.1). Of a question that is not known, or is declared in
+    a way it cannot be used, it says only what holds for any declaration of two answers or more."""
 
-    def __init__(self, declared: Any = None) -> None:
+    def __init__(self, declared: Any = None, *, known: bool = True) -> None:
+        self.known = known
         self.entries: Mapping[str, Any] = declared if isinstance(declared, Mapping) else {}
         self._allowed: dict[Presence, dict[str, Answers]] = {}
         self._answers: dict[str, frozenset[str]] = {}
@@ -75,7 +78,11 @@ class Questions:
         """True for a question that is declared, but not in a way it can be used
         (question-invalid says so)."""
         kind = self.type(question)
-        return question in self.entries and (kind is None or kind == "choice" and not self.answers(question))
+        return question in self.entries and (kind is None or kind == "choice" and not self._known(question))
+
+    def open(self, question: str) -> bool:
+        """True for a question whose answers are not known."""
+        return not self.known or self.broken(question)
 
     # ── Conditions ────────────────────────────────────────────────
 
@@ -94,7 +101,7 @@ class Questions:
             return f"tests a value of '{question}', a boolean question: write '{question}' or '!{question}'"
         if kind == "choice" and condition.value is None:
             return f"names '{question}', a choice question, without a value: write '{question}:value'"
-        if kind == "choice" and condition.value not in self.answers(question):
+        if kind == "choice" and condition.value not in self._known(question):
             return f"tests the value '{condition.value}', which '{question}' does not declare"
         return ""
 
@@ -108,18 +115,19 @@ class Questions:
                 if question not in found:
                     found[question] = Answers(frozenset(), all_but=True)
                 found[question] = found[question].minus(self._refused(condition))
+            for question, answers in found.items():
+                known = self._known(question)
+                if answers.all_but and len(known) <= 8 and not self.open(question):
+                    found[question] = Answers(known - answers.named)  # (few enough to name: see ``Alternatives``)
             self._allowed[presence] = found
         return found
 
     def _refused(self, condition: Condition) -> Answers:
         """The answers with which *condition* does not hold."""
-        known = self._known(condition.question)
-        named = condition.value if condition.value is not None else "true"
-        only = Answers(frozenset({named}) & known)
-        everything = Answers(frozenset(), all_but=True)
-        if self.type(condition.question) == "boolean":  # (two answers: named one by one)
-            return Answers(known - only.named if not condition.negated else only.named)
-        return only if condition.negated else everything.minus(only)
+        only = frozenset({condition.value if condition.value is not None else "true"})
+        if not self.open(condition.question):
+            only &= self._known(condition.question)
+        return Answers(only, all_but=not condition.negated)
 
     def _known(self, question: str) -> frozenset[str]:
         found = self._answers.get(question)
@@ -128,8 +136,10 @@ class Questions:
         return found
 
     def _none(self, question: str, answers: Answers) -> bool:
-        """True if *answers* are no answers to *question*."""
-        return len(answers.named) >= len(self._known(question)) if answers.all_but else not answers.named
+        """True if *answers* are no answers to *question*, or may be none when its answers are not known."""
+        if not answers.all_but:
+            return not answers.named
+        return len(answers.named) >= (2 if self.open(question) else len(self._known(question)))
 
     def satisfiable(self, presence: Presence) -> bool:
         """True if some answers make every condition of *presence* true (§T4)."""
@@ -158,20 +168,24 @@ class Questions:
         whenever it is, or for each answer to one question one that is there with that answer."""
         if not isinstance(declarations, Alternatives):
             declarations = Alternatives(self, declarations)
+        if any(self.open(each) for each in declarations.testing) or any(self.open(each.question) for each in reference):
+            return True  # (nothing shows that it is not)
         if any(self.covers(each, reference) for each in declarations.beside(reference)) or not self.satisfiable(reference):
             return True
-        testing: dict[str, list[Presence]] = {}
-        for each in declarations:
-            for question in self.allowed(each):
-                testing.setdefault(question, []).append(each)
         given = self.allowed(reference)
-        for question, those in testing.items():
-            missing = given.get(question, _EVERY)
+        for question, those in declarations.testing.items():
+            # The answers left without a declaration: these, without the ones *found*.
+            missing, found = given.get(question, _EVERY), set[str]()
             for each in those:
+                if not self.covers(each, reference, but=question):
+                    continue
                 allowed = self.allowed(each)[question]
-                if not self._none(question, missing.both(allowed)) and self.covers(each, reference, but=question):
+                if allowed.all_but:
                     missing = missing.minus(allowed)
-            if self._none(question, missing):
+                else:
+                    found |= allowed.named
+            left = len(found | missing.named) < len(self._known(question)) if missing.all_but else missing.named - found
+            if not left:
                 return True
         return False
 
@@ -203,16 +217,19 @@ _EVERY = Answers(frozenset(), all_but=True)
 class Alternatives:
     """The presences of the places that have one identifier, each once, in the order they are added.
 
-    A template can give an identifier to one place for each of thousands of answers. So
-    that not every place is compared with every other, those that need certain answers to
-    one question, that of the first such place, are kept by answer."""
+    A template can give an identifier to one place for each of thousands of answers. So that not
+    every place is compared with every other, they are kept by the answers they need, for the first
+    few questions of which a place needs certain answers."""
+
+    _MOST = 8  # questions that the places are kept by: each place is kept for each of them
 
     def __init__(self, questions: Questions, presences: Iterable[Presence] = ()) -> None:
         self._questions = questions
         self._places: dict[Presence, int] = {}
-        self._question: str | None = None
-        self._by_answer: dict[str, list[Presence]] = {}
-        self._others: list[Presence] = []
+        #: The places that test each question.
+        self.testing: dict[str, list[Presence]] = {}
+        #: By question, the places that need each answer to it, and those that need no certain one.
+        self._by_answer: dict[str, tuple[dict[str, list[Presence]], list[Presence]]] = {}
         for each in presences:
             self.add(each)
 
@@ -222,44 +239,43 @@ class Alternatives:
     def __len__(self) -> int:
         return len(self._places)
 
-    def _named(self, presence: Presence) -> frozenset[str] | None:
-        """The answers to the question of this index that *presence* needs one of; None for any other presence."""
-        if self._question is None:
-            return None
-        allowed = self._questions.allowed(presence).get(self._question)
-        return None if allowed is None or allowed.all_but else allowed.named
-
     def add(self, presence: Presence) -> None:
         if presence in self._places:
             return
+        needed = self._questions.allowed(presence)
+        for question, answers in needed.items():
+            self.testing.setdefault(question, []).append(presence)
+            if not answers.all_but and question not in self._by_answer and len(self._by_answer) < self._MOST:
+                self._by_answer[question] = {}, list(self._places)
         self._places[presence] = len(self._places)
-        if self._question is None:
-            tested = self._questions.allowed(presence)
-            self._question = min((name for name, answers in tested.items() if not answers.all_but), default=None)
-        named = self._named(presence)
-        if named is None:
-            self._others.append(presence)
-        for answer in named or ():
-            self._by_answer.setdefault(answer, []).append(presence)
+        for question, (by_answer, others) in self._by_answer.items():
+            answers = needed.get(question, _EVERY)
+            if answers.all_but:
+                others.append(presence)
+            for answer in () if answers.all_but else answers.named:
+                by_answer.setdefault(answer, []).append(presence)
+
+    def _groups(self, presence: Presence) -> list[Iterable[Presence]]:
+        """Groups of places, each in order, that hold all that can be there together with *presence*."""
+        fewest: list[Iterable[Presence]] = [self._places]
+        size = len(self._places)
+        for question, answers in self._questions.allowed(presence).items():
+            if question in self._by_answer and not answers.all_but:
+                by_answer, others = self._by_answer[question]
+                groups = [others, *(by_answer[answer] for answer in answers.named if answer in by_answer)]
+                if (count := sum(map(len, groups))) < size:
+                    fewest, size = [*groups], count
+        return fewest
 
     def beside(self, presence: Presence) -> Iterator[Presence]:
         """The presences that can be there together with *presence*, and some that cannot."""
-        named = self._named(presence)
-        if named is None:
-            yield from self._places
-            return
-        yield from self._others
-        for answer in named:
-            yield from self._by_answer.get(answer, ())
+        for group in self._groups(presence):
+            yield from group
 
     def together(self, presence: Presence, *, but: Presence | None = None) -> Presence | None:
         """The first presence other than *but* that can be there together with *presence*, or None."""
-        named = self._named(presence)
-        groups: Iterable[Iterable[Presence]] = (
-            [self._places] if named is None else [self._others, *(self._by_answer.get(answer, ()) for answer in named)]
-        )
         found = [
             next((each for each in group if each != but and self._questions.together(each, presence)), None)
-            for group in groups
+            for group in self._groups(presence)
         ]
         return min((each for each in found if each is not None), key=self._places.__getitem__, default=None)

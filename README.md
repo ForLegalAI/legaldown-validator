@@ -188,7 +188,8 @@ file that is not read, is refused, and what assembly makes is validated before i
 `-i` asks for the answers that are missing, as the questions are reached; there, `yes` and `no` are
 understood. The prompts go to standard error. `--save-answers FILE` writes the answers used, with
 those typed, also after an interruption; comments in an answers file it replaces are lost. It is
-refused for a file that the template names, or that assembly writes.
+refused for a file that the template names, that assembly writes, or that is there and holds no
+answers.
 
 `questions` lists the questions reached, which are unanswered, which stop assembly, and what is
 wrong with the answers. `--format json` is `Form.as_dict()`, and `--check` exits 1 for answers that

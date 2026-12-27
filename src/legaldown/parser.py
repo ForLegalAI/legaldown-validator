@@ -1549,8 +1549,8 @@ def _parse_body(
             blocks.append(Block(kind="quote", text=normalise_text("quote", raw) if tidy else raw))
             if headings and is_drafting_marker(quoted[0]):
                 blocks[-1].lazy_lines = [
-                    text for text, source in zip(quoted, lines[index:end], strict=True) if source.lstrip(" \t")[:1] != ">"
-                    or indent_width(source) >= 4
+                    number for number, source in enumerate(lines[index:end])
+                    if source.lstrip(" \t")[:1] != ">" or indent_width(source) >= 4
                 ]
             index = end
             # The quote took every line it could continue; a paragraph after

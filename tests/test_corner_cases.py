@@ -60,6 +60,26 @@ def test_a_drafting_note_with_no_such_line_is_written_as_before():
     assert serialize(parse(quote)).endswith("> a\n> b\n")
 
 
+def test_a_line_of_a_note_that_reads_like_the_clause_under_it_stays_in_the_note():
+    note = "> [!DRAFTING]\n> # When to use\n> Delete this clause.\n> Ask a partner first.\nDelete this clause.\n"
+    text = FRONT + SECTION + note + "\nThe fee is due.\n"
+    assert serialize(parse(text)) == text
+    assert _rules(text) == ["drafting-note-invalid"]
+
+
+def test_a_drafting_note_changed_in_code_stays_one_note():
+    document = parse(LOST)
+    note = document.sections[1].blocks[0]
+    note.text = "[!DRAFTING]\n# Heading\nclause\nmore"
+    again = parse(serialize(document)).sections[1].blocks
+    assert [(block.kind, block.text) for block in again] == [("quote", note.text)]
+
+
+def test_the_space_at_the_end_of_the_frontmatter_s_last_text_is_kept():
+    document = parse('---\ntitle: "x\u00a0"\n---\n\n# A\n')
+    assert document.metadata.title == "x\u00a0" == parse(serialize(document)).metadata.title
+
+
 def test_a_directive_in_the_frontmatter_is_written_in_quotation_marks():
     text = '---\ntitle: "Lease {{placeholder:x}}"\n---\n\n# A\n\nx\n'
     assert 'title: \'Lease {{placeholder:x}}\'\n' in serialize(parse(text))
@@ -117,9 +137,16 @@ def test_frontmatter_is_yaml_1_2(line, title):
     assert parse(serialize(document)).metadata.title == title
 
 
-@pytest.mark.parametrize("text", ["\ttitle: T", "title: T\n\tlanguage: en", "parties:\n\t- id: a", "a:\n\tb: c", "-\t- a\n\t- b"])
+@pytest.mark.parametrize("text", ["\ttitle: T", "title: T\n\tlanguage: en", "parties:\n\t- id: a", "a:\n\tb: c", "-\t- a\n\t- b", "title: v\n\t\n  w"])
 def test_a_tab_is_no_indentation_in_frontmatter(text):
     assert _rules_kept(f"---\n{text}\n---\n\n# A\n\nx\n") == ["frontmatter-invalid-yaml"]
+
+
+@pytest.mark.parametrize("used", [
+    "".join(map(chr, range(0xE000, 0xF900))), " ".join(f"{code:x}" for code in range(0xE000, 0xF900)),
+])
+def test_frontmatter_with_every_character_for_private_use(used):
+    assert parse(f"---\ntitle: a\x85b\nnote: {used}\n---\n\n# A\n").metadata.title == "a\x85b"
 
 
 def _rules_kept(text):
@@ -190,6 +217,64 @@ def test_a_default_whose_placeholders_may_be_in_an_unread_file(tmp_path):
     assert [rule for rule, *_ in found] == ["check-not-performed"]
 
 
+ALTERNATIVES = """
+# A {#a}
+
+t
+
+# B {#a when=q}
+
+"T" {{def: t}} and "T" {{def: t}} {{term: t}} {#p when=q}
+
+# C {#c when=q}
+
+t
+
+# D {#c when=q}
+
+t
+
+# E {#e when=!q}
+
+t
+
+# F {#e when=q}
+
+{{ref: e}} {{ref: c}}
+"""
+
+
+@pytest.mark.parametrize("fields", ["questions: [x]\n", "questions:\n  q: x\n", "@x\n"])
+def test_collisions_that_no_questions_could_undo_are_reported(fields):
+    found = [rule for rule in _rules_kept(f"---\ntitle: T\n{fields}---\n{ALTERNATIVES}")
+             if rule not in ("metadata-form-invalid", "question-invalid", "frontmatter-invalid-yaml")]
+    assert sorted(found) == ["anchor-duplicate", "anchor-duplicate", "def-duplicate-id"]
+
+
+@pytest.mark.parametrize(("entry", "rules"), [
+    ("id: [a1]\n    title: T\n    file: x.pdf", ["metadata-form-invalid", "term-undefined"]),
+    ('id: "{{placeholder: p}}"\n    title: T\n    file: x.pdf', ["placeholder-in-structural-field", "term-undefined"]),
+    ("id: a1\n    title: T\n    file: [a.lgd]", ["attachment-unreferenced", "metadata-form-invalid"]),
+])
+def test_what_an_attachment_s_file_may_declare_depends_on_its_file(tmp_path, entry, rules):
+    fields = f"attachments:\n  - {entry}\n"
+    found = _found(tmp_path, SECTION + "{{term: nope}} {{ref: nope}}\n", {"x.pdf": "x"}, fields)
+    assert sorted({rule for rule, *_ in found} - {"attachment-unreferenced"}) == [r for r in rules if r != "attachment-unreferenced"]
+
+
+def test_nothing_is_called_unused_where_a_file_is_not_named():
+    text = "---\ntitle: T\nquestions:\n  q:\n    type: boolean\n  m:\n    type: money\n    default: 500\nattachments: x\n---\n\n" \
+           '# A {#a}\n\n"T" {{def: t}} {{term: u}}\n\n# B {#b when=q}\n\nx\n\n# C\n\n{{ref: b}}\n'
+    assert _rules(text) == ["metadata-form-invalid"]
+
+
+@pytest.mark.parametrize(("kind", "default", "wrong"), [("duration", "0", True), ("duration", "1.5", False), ("money", "500", False)])
+def test_a_default_that_no_placeholder_could_make_right(tmp_path, kind, default, wrong):
+    fields = f"questions:\n  x:\n    type: {kind}\n    default: {default}\n"
+    found = _found(tmp_path, SECTION + "{{include: ../p.lgd}}\n", {"../p.lgd": "## B\n\nx\n"}, fields)
+    assert ("question-invalid" in [rule for rule, *_ in found]) == wrong
+
+
 def test_questions_of_the_wrong_form_leave_their_uses_unjudged():
     assert _rules("---\ntitle: T\nquestions: text\n---\n\n# A\n\nx {when=d}\n\n{{choose: c, a=1}}\n") == ["metadata-form-invalid"]
 
@@ -202,7 +287,9 @@ def test_a_fragment_that_is_for_no_template_is_not_checked_as_one():
 
 # ── The index ────────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize(("more", "shown"), [("    number: A\n", "A"), ("", "S")])
+@pytest.mark.parametrize(("more", "shown"), [
+    ("    number: A\n", "A"), ("    number: |\n      A\n", "A"), ("", "S"), ("    number: [1]\n", "S"),
+])
 def test_an_attachment_is_shown_by_its_number_or_else_its_title(more, shown):
     text = f"---\ntitle: T\n{ATTACHMENT.format('s.pdf', more)}---\n\n# A\n\n{{{{attach: s}}}}\n"
     assert validate(parse(text)).index.attachment_lookup == {"s": shown}
@@ -240,6 +327,23 @@ def test_the_answers_are_not_saved_over_a_file_of_the_template(template, capsys,
     code = main(["assemble", str(template / "t/main.lgd"), "--answers", str(template / "a.yaml"), "--save-answers", str(part), *extra])
     assert code == EXIT_ERROR and "p.lgd" in capsys.readouterr().err
     assert part.read_text() == "## B {#b}\n\nz\n" and not (template / "out").exists()
+
+
+@pytest.mark.parametrize("name", ["q.lgd", "pic.png", "lo_go.png"])
+def test_the_answers_are_saved_only_over_answers(template, capsys, name):
+    """These files are named where no file may be, so that nothing looks for them."""
+    held = b"# Only headings {#o}\n" if name == "q.lgd" else b"\x89PNG"
+    _files(template, {f"t/{name}": held, "t/p.lgd": "## B ![x](pic.png)\n\n{{include: q.lgd}}\n\n![x](lo\\_go.png)\n"})
+    code = main(["assemble", str(template / "t/main.lgd"), "--answers", str(template / "a.yaml"), "--save-answers", str(template / "t" / name)])
+    assert code == EXIT_ERROR and "would be overwritten" in capsys.readouterr().err
+    assert (template / "t" / name).read_bytes() == held
+
+
+def test_the_output_does_not_replace_the_answers(template, capsys):
+    _files(template, {"out/main.lgd": "q: true\n"})
+    code = main(["assemble", str(template / "t/main.lgd"), "--answers", str(template / "out/main.lgd"), "-o", str(template / "out")])
+    assert code == EXIT_ERROR and "the answers" in capsys.readouterr().err
+    assert (template / "out/main.lgd").read_text() == "q: true\n"
 
 
 def test_the_answers_are_not_saved_over_what_assembly_writes(template, capsys):

@@ -14,6 +14,14 @@ def _questions(n: int) -> str:
     return "---\ntitle: T\nquestions:\n" + "".join(f"  q{i}:\n    type: boolean\n" for i in range(n)) + "---\n\n"
 
 
+def _choices(n: int, two: str, many: str = "s") -> str:
+    values = "".join(f"      v{i}: V\n" for i in range(n))
+    kinds = {"c": values, many: values, two: "      l: L\n      r: R\n"}
+    return "---\ntitle: T\nquestions:\n" + "".join(
+        f"  {name}:\n    type: choice\n    choices:\n{choices}" for name, choices in kinds.items()
+    ) + "---\n\n"
+
+
 _SHAPES = {
     "sections of one title": lambda n: FRONT + "# T\n\nx\n\n" * n,
     "conditional sections of one title": lambda n: FRONT + "# T {when=q}\n\n# T {when=!q}\n\n" * n,
@@ -40,6 +48,16 @@ _SHAPES = {
     "markers left open": lambda n: FRONT + "x " + "{#" * n,
     "links and emphasis": lambda n: FRONT + "[*a*](https://x) " * n,
     "stars that nothing closes": lambda n: FRONT + "# " + "*a " * n + "b_ " * n,
+    "a section for each choice in another's": lambda n: _choices(n // 2, "a") + "# O {when=a:l}\n\n" + "".join(
+        f"## T {{#t when=c:v{i}}}\n\nx\n\n" for i in range(n // 2)
+    ),
+    "a section for each choice but one": lambda n: _choices(n // 2, "z") + "# O {when=z:l}\n\n" + "".join(
+        f"## T {{#t when=c:v{i}}}\n\nx\n\n" for i in range(n // 4)
+    ) + "# P {when=!z:l}\n\n" + "".join(f"## T {{#t when=!c:v{i}}}\n\nx\n\n" for i in range(n // 4)),
+    "references with a condition each to a section for each choice": lambda n: _choices(n // 2, "a", many="r") + "".join(
+        f"# T {{#t when=c:v{i}}}\n\nx\n\n# R {{when=!r:v{i}}}\n\n{{{{ref: t}}}}\n\n" for i in range(n // 4)
+    ),
+    "a drafting note with lines outside it": lambda n: FRONT + "> [!DRAFTING]\n" + "".join(f"> a{i}\nb{i}\n" for i in range(n)),
     "separate lists": lambda n: FRONT + "- a\n- b\n\nt\n\n" * (n // 4),
     "a title of blanks left open": lambda n: '---\ntitle: "' + "{{placeholder: x " * n + '"\n---\n\n# A\n',
     "attachments": lambda n: "---\ntitle: T\nattachments:\n" + "".join(
