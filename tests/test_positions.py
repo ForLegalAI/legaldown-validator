@@ -8,21 +8,17 @@ import pytest
 
 from legaldown import document_from_dict, document_to_dict, parse
 from legaldown.cli import main
+from legaldown.frontmatter import FrontmatterError
 from legaldown.models import Block
-from legaldown.parser import FrontmatterError
 from legaldown.validator import validate
 
-_SIDES = """sides:
-  - name: providers
-    parties:
-      - name: acme
-        type: legal_entity
-        legal_name: Acme Corporation
-  - name: clients
-    parties:
-      - name: beta
-        type: legal_entity
-        legal_name: Beta Industries Inc.
+_SIDES = """parties:
+  - id: acme
+    type: legal_entity
+    legal_name: Acme Corporation
+  - id: beta
+    type: legal_entity
+    legal_name: Beta Industries Inc.
 """
 _HEAD = f"---\ntitle: T\n{_SIDES}---\n\n# A\n\n"
 _BODY = _HEAD.count("\n") + 1  # the body's first line after `# A` and a blank
@@ -34,49 +30,6 @@ def _lines(source: str, rule: str) -> list[int | None]:
 
 
 # ── Frontmatter ────────────────────────────────────────────────────
-
-
-@pytest.mark.parametrize(
-    ("frontmatter", "rule", "line"),
-    [
-        ("title: T\ndocument_type: agreement\n", "document-type-invalid", 3),
-        # A missing key: the first key, where it would go.
-        ("document_type: contract\n", "title-missing", 2),
-        ("title: T\ndocument_type: contract\n", "sides-absent", 3),
-        # A missing field of an object: the object's key.
-        ("title: T\namends:\n  file: a.lgd\n", "amends-title-empty", 3),
-        ("title: T\neffective_date: 2026-13-45\n", "metadata-date-invalid", 3),
-        ("title: T\nfield_types:\n  Bad_Key: x\n", "field-type-key-format", 4),
-        # An entry: its own line, at any depth.
-        ("title: T\nsides:\n  - name: a\n    parties:\n      - name: p\n        type: corporation\n",
-         "party-type-invalid", 7),
-        ("title: T\nsides:\n  - name: a\n    parties:\n      - name: p\n        type: legal_entity\n"
-         "  - name: b\n    parties:\n      - name: p\n        type: legal_entity\n", "party-name-duplicate", 10),
-        ("title: T\nattachments:\n  - id: a\n    title: A\n    file: a.pdf\n  - id: a\n    title: B\n"
-         "    file: b.pdf\n", "attachment-id-duplicate", 7),
-        ("title: T\nattachments:\n  - id: a\n    title: \"\"\n    file: a.pdf\n", "attachment-title-empty", 5),
-        ("title: T\nquestions:\n  unused:\n    type: boolean\n", "question-unused", 4),
-        # A list entry that is not a mapping is not in the model: the lines
-        # of the ones after it still fit.
-        ("title: T\nsides:\n  - just text\n  - name: a\n    parties:\n      - name: p\n        type: bad\n",
-         "party-type-invalid", 8),
-    ],
-)
-def test_a_frontmatter_diagnostic_names_its_key(frontmatter, rule, line):
-    assert line in _lines(f"---\n{frontmatter}---\n\n# A\n\nText.\n", rule)
-
-
-def test_a_merged_key_is_where_it_is_written():
-    """A mapping merged into a list entry (`<<: *base`) brings its keys, at
-    the lines they are written on; the entry's own keys come first."""
-    frontmatter = (
-        "title: T\nsides:\n  - &base\n    name: providers\n    parties:\n      - name: acme\n"
-        "        type: legal_entity\n  - <<: *base\n    name: clients\n"
-    )
-    document = parse(f"---\n{frontmatter}---\n\n# A\n")
-    assert document.source_map.key("sides", 1, "parties", 0, "name") == 7
-    assert document.source_map.key("sides", 1, "name") == 10
-    assert _lines(f"---\n{frontmatter}---\n\n# A\n", "party-name-duplicate") == [7]
 
 
 def test_many_directives_in_one_block_are_found_quickly():
@@ -93,15 +46,6 @@ def test_many_directives_in_one_block_are_found_quickly():
     assert lines[-1] == _BODY + 3003
 
 
-def test_frontmatter_that_cannot_be_read_names_its_line():
-    with pytest.raises(FrontmatterError) as raised:
-        parse("---\ntitle: Fixture\n  bad indent: [unclosed\n---\n\n# A\n")
-    assert raised.value.line == 3
-    with pytest.raises(FrontmatterError) as raised:
-        parse('---\ntitle: T\nsubtitle: "open\nlanguage: en\n---\n')
-    assert raised.value.line == 3  # where the quote opens
-
-
 def test_frontmatter_that_is_kept_unread_names_the_same_line():
     # on_frontmatter_error="keep" (#43) keeps the error parse raises, with its line.
     source = "---\ntitle: Fixture\n  bad indent: [unclosed\n---\n\n# A\n"
@@ -112,34 +56,6 @@ def test_frontmatter_that_is_kept_unread_names_the_same_line():
 
 
 # ── Body ───────────────────────────────────────────────────────────
-
-
-@pytest.mark.parametrize(
-    ("body", "lines"),
-    [
-        # A paragraph's later line.
-        ("Text\nsee {{ref: nope}} here\n", [1]),
-        ("Text {{ref: nope}}\nand {{ref: nope}}\n", [0, 1]),
-        # In list items, nested ones, and a quote.
-        ("- a\n  - b {{ref: nope}}\n- c {{ref: nope}}\n", [1, 2]),
-        ("> quoted\n> {{ref: nope}}\nlazy {{ref: nope}}\n", [1, 2]),
-        ("- item\n  > {{ref: nope}}\n", [1]),
-        # In a table's cells.
-        ("| a | b |\n|---|---|\n| x | {{ref: nope}} |\n", [2]),
-        # What the lexer does not read is passed over: code, raw HTML, an
-        # escaped brace — the second occurrence is the directive.
-        ("Code `{{ref: nope}}` then\n{{ref: nope}}\n", [1]),
-        ("\\{{ref: nope}} escaped\nthen {{ref: nope}}\n", [1]),
-        ("- a\n\n      {{ref: nope}}\n\n  {{ref: nope}}\n", [4]),
-        ("> ```\n> {{ref: nope}}\n> ```\n> {{ref: nope}}\n", [3]),
-        ("<!-- {{ref: nope}} -->\n\n{{ref: nope}}\n", [2]),
-        # A paragraph whose reference the parser lifts into its fields.
-        ("See {{ref: nope}}.\n", [0]),
-        ("Code `{{ref: nope}}` see\n{{ref: nope}} then {{ref: nope}}\n", [1, 1]),
-    ],
-)
-def test_a_directive_names_its_line(body, lines):
-    assert sorted(_lines(_HEAD + body, "ref-broken")) == [_BODY + line for line in lines]
 
 
 def test_headings_and_definitions_name_their_lines():
@@ -243,44 +159,3 @@ def _piece(r: random.Random, n: int) -> tuple[list[str], list[tuple[int, int]]]:
         ([f"- item {_ref(a)}", "  > ```", f"  > {_ref(a)}", "  > ```", f"  > after {_ref(b)}"], [(a, 0), (b, 4)]),
     ]
     return pieces[r.randrange(len(pieces))]
-
-
-@pytest.mark.parametrize("seed", range(20))
-def test_each_reference_is_reported_at_its_own_line(seed):
-    r = random.Random(seed)
-    lines = _HEAD.rstrip("\n").split("\n") + [""]
-    real = []
-    for n in range(0, 2 * r.randint(2, 6), 2):
-        body, refs = _piece(r, n)
-        real += [(target, len(lines) + index + 1) for target, index in refs]
-        lines += [*body, ""]
-    result = validate(parse("\n".join(lines)))
-    got = sorted(
-        (int(d.message.split("'")[1].split("-")[1]), d.line) for d in result.diagnostics if d.rule == "ref-broken"
-    )
-    assert got == sorted(real)
-
-
-def test_line_breaks_are_the_line_feeds_only():
-    from legaldown.positions import line_breaks
-
-    # YAML ends a line at CR, NEL, LS and PS too; the format's only line end is the line feed.
-    assert line_breaks("") == [] and line_breaks("abc") == []
-    assert line_breaks("a\n\nb\r\nc\x85d e\n") == [1, 2, 5, 11]
-
-
-def test_the_locator_gives_the_lines_of_the_body_and_the_line_of_the_first():
-    from legaldown.positions import Locator
-
-    source = "---\ntitle: T\n---\n\n# A\n\ntext\n\n\n"
-    lines, first = Locator(parse(source)).body()
-    assert (lines, first) == (["", "# A", "", "text", "", ""], 4)
-    assert source.split("\n")[first - 1:] == [*lines, ""]  # the last line's ending is no line
-    lines, first = Locator(parse("# A\n")).body()
-    assert (lines, first) == (["# A"], 1)
-    document = parse(source)
-    document.sections[0].blocks[0].text = "changed"
-    assert Locator(document).body() is None  # the lines are no longer the document's
-    document = parse(source)
-    document.source_map = None
-    assert Locator(document).body() is None

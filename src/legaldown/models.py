@@ -6,7 +6,7 @@ as ``Document.from_dict`` and ``Document.to_dict``).
 """
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 from .markdown import LINE_ENDING_RE, is_blank, no_blank_lines, strip_text
 
 if TYPE_CHECKING:
-    from .parser import FrontmatterError
+    from .frontmatter import FrontmatterError
     from .positions import SourceLayout
 
 # ---------------------------------------------------------------------------
@@ -24,102 +24,83 @@ if TYPE_CHECKING:
 
 @dataclass(slots=True)
 class Representative:
-    """A person acting on behalf of a party (e.g. CEO, attorney)."""
+    """A person or entity acting on behalf of a party, such as a director (§3.5)."""
     name: str = ""
     title: str = ""
-
-
-@dataclass(slots=True)
-class CustomField:
-    """An arbitrary key-value pair attached to a party."""
-    label: str = ""
-    value: str = ""
+    #: Its other fields (§3.7), as read: see ``Metadata.fields``.
+    fields: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
 class Amends:
-    """Reference to the document this one amends (§3.8); also the object form
-    of ``supersedes``, which has the same fields."""
+    """The document this one amends (§3.8)."""
     title: str = ""
     file: str = ""
+    #: Its other fields (§3.7): see ``Metadata.fields``.
+    fields: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
 class Attachment:
-    """A file attachment declared in document metadata."""
+    """A file attachment declared in document metadata (§3.9)."""
     id: str = ""
+    #: The number of the attachment, as a text (``A``, ``1``, ``III``); ``""`` for none.
+    number: str = ""
     title: str = ""
     file: str = ""
     #: In a template, the condition under which the attachment is present
-    #: (§15.3), as written.
+    #: (§T3), as written.
     when: str = ""
+    #: Its other fields (§3.7): see ``Metadata.fields``.
+    fields: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
 class Party:
-    """A contractual party (legal entity or natural person)."""
-    name: str = ""
-    label: str = ""
-    #: legal_entity or natural_person. REQUIRED (§3.4) and deliberately not
-    #: defaulted: an unset type must reach the validator as party-type-invalid
-    #: rather than be silently chosen here.
-    type: str = ""
+    """One who takes part in the document (§3.3, §3.4)."""
+    id: str = ""
     legal_name: str = ""
-    identification_number: str = ""
+    #: The text that groups parties, for display only: parties whose ``side`` is
+    #: the same text form one group, printed under it as a heading.
+    side: str = ""
+    #: False for a party that does not sign, such as the addressee of a notice.
+    signs: bool = True
+    #: legal_entity or natural_person; optional, and ``""`` when not said.
+    type: str = ""
     address: str = ""
+    identification_number: str = ""
     date_of_birth: str = ""
     representatives: list[Representative] = field(default_factory=list)
-    custom_fields: list[CustomField] = field(default_factory=list)
-
-
-@dataclass(slots=True)
-class Side:
-    """A contractual side grouping one or more parties."""
-    name: str = ""
-    label: str = ""
-    parties: list[Party] = field(default_factory=list)
+    #: Its other fields (§3.7), such as a tax number: see ``Metadata.fields``.
+    fields: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
 class Metadata:
-    """Document-level metadata from YAML frontmatter."""
+    """Document-level metadata from YAML frontmatter (§3). Every value is a text,
+    read as it is written; ``""`` stands for a field that is absent or has no value."""
     title: str = "Untitled Agreement"
     subtitle: str = ""
-    version: str = ""
-    document_type: str = "contract"
-    effective_date: str = ""
-    field_types: dict[str, str] = field(default_factory=dict)
-    governing_law: str = ""
-    #: The document's language (ISO 639-1), or ``""`` when it says none: §3.2 gives it no default,
-    #: so none is invented here (as for ``Party.type``). ``empty_document`` says ``"en"``.
-    language: str = ""
-    include_signatures: bool = True
-    tags: list[str] = field(default_factory=list)
-    sides: list[Side] = field(default_factory=list)
-    translations: dict[str, str] = field(default_factory=dict)
-    authoritative: str = ""
-    adopted_by: str = ""
-    adoption_date: str = ""
-    #: A description of the superseded document, or the object form (§3.2).
-    supersedes: str | Amends = ""
-    amends: Amends | None = None
-    attachments: list[Attachment] = field(default_factory=list)
     #: The specification version the document targets (§3.2).
     legaldown: str = ""
-    #: The template questions (§15.2) as written — kept raw so the validator
+    parties: list[Party] = field(default_factory=list)
+    #: The document's language (ISO 639-1), or ``""`` when it says none.
+    language: str = ""
+    translations: dict[str, str] = field(default_factory=dict)
+    authoritative: str = ""
+    amends: Amends | None = None
+    attachments: list[Attachment] = field(default_factory=list)
+    #: The template questions (§T2) as written — kept raw so the validator
     #: can report a malformed declaration. ``None`` when the document
     #: declares none.
     questions: Any = None
-    #: Frontmatter keys (``questions``, ``attachments``) the parsed source
-    #: does not write as §15.2 requires for assembly to edit them line by
-    #: line: in YAML block style, each attachment entry beginning with
-    #: ``id``. Only ``parse`` and ``load`` set it: a document built or rebuilt
-    #: from a dict has no source, and the serializer writes block style.
-    not_line_editable: list[str] = field(default_factory=list)
-    #: True when the parsed source has no frontmatter (§3.1): no ``---``
-    #: block opens it, or the block's YAML is not a mapping of fields, in
-    #: which case the source is all body. Only ``parse`` and ``load`` set it,
-    #: like ``not_line_editable``.
+    #: The other fields of the frontmatter (§3.7), by key: texts, ``None``, lists
+    #: and dicts. The specification gives them no meaning. A field of the
+    #: specification that has the wrong form, such as ``title: [Name]``, is kept
+    #: here too, under its own name, so that nothing the source says is lost.
+    fields: dict[str, Any] = field(default_factory=dict)
+    #: True when the parsed source has no frontmatter (§3.1). Only ``parse``
+    #: and ``load`` set it.
     frontmatter_absent: bool = False
 
 
@@ -204,7 +185,7 @@ class Section:
     identifier: str = ""
     blocks: list[Block] = field(default_factory=list)
     #: In a template, the condition under which the section is present
-    #: (§15.3), as written.
+    #: (§T3), as written.
     condition: str = ""
 
 
@@ -247,9 +228,8 @@ class Document:
         0.3). ``None`` reads as ``{}``.
 
         A document built from a dict has no ``source_map`` and no ``path``,
-        and the fields that describe a parsed source,
-        ``Metadata.not_line_editable`` and ``Metadata.frontmatter_absent``,
-        are left at their defaults: only ``parse`` and ``load`` set them (and
+        and ``Metadata.frontmatter_absent``, which describes a parsed source,
+        is left at its default: only ``parse`` and ``load`` set it (and
         ``Document.frontmatter_error``, which is ``None``)."""
         return document_from_dict(data)
 
@@ -258,8 +238,8 @@ class Document:
         filename and preamble — that ``Document.from_dict`` reads back. Not
         part of it: ``source_map`` and ``path``, which describe where the
         document was read from rather than what it says (and
-        ``Metadata.not_line_editable`` and ``Metadata.frontmatter_absent``,
-        which it holds but ``from_dict`` does not read).
+        ``Metadata.frontmatter_absent``, which it holds but ``from_dict`` does
+        not read).
 
         Raises a ``FrontmatterError`` for a document whose frontmatter could
         not be read (``parse(on_frontmatter_error="keep")``), as
@@ -350,21 +330,11 @@ BLOCK_DEFAULTS: dict[str, dict[str, Any]] = {
 def normalise_field(value: Any, default: str = "") -> str:
     """Coerce a value to a stripped string, falling back to *default*. The rule
     for the identifiers, terms, targets and labels of a block, and a section's
-    title, identifier and condition: ``block_from_dict`` and
+    identifier and condition: ``block_from_dict`` and
     ``section_from_dict`` apply it, and so does the parser where it builds them
     (#110)."""
     result = str(value or "").strip()
     return result or default
-
-
-def normalise_title(value: Any) -> str:
-    """A section's title: stripped, ``DEFAULT_SECTION_TITLE`` when it is empty."""
-    return normalise_field(value, DEFAULT_SECTION_TITLE)
-
-
-def _clean_list(values: list) -> list[str]:
-    """Strip and filter empty strings from a list."""
-    return [str(v).strip() for v in values if str(v).strip()]
 
 
 def _cell(value: Any) -> str:
@@ -374,11 +344,11 @@ def _cell(value: Any) -> str:
 def _table_rows(rows: list, width: int) -> list[list[str]]:
     """Strip cells, keeping empty ones and empty rows: a table's cells are
     positional. With a header (*width* > 0), each row is padded with empty
-    cells or cut to its width, as GFM renders it."""
+    cells to its width."""
     cleaned = [[_cell(cell) for cell in (row if isinstance(row, (list, tuple)) else [row])] for row in rows]
     if not width:
         return cleaned
-    return [row[:width] + [""] * (width - len(row)) for row in cleaned]
+    return [row + [""] * (width - len(row)) for row in cleaned]
 
 
 _ALIGNMENTS = frozenset({"left", "right", "center"})
@@ -393,62 +363,6 @@ def _table_align(values: list, width: int) -> list[str]:
     return align[:width] + [""] * (width - len(align))
 
 
-def _to_bool(value: Any, *, default: bool = False) -> bool:
-    """Parse a truthy value from various representations."""
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return default
-    return str(value).strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _keeps(each: Any, skip_blank: bool) -> bool:
-    """Whether ``_parse_str_dict`` keeps an entry whose key or value is *each*: not if it is falsy (null,
-    empty, ``0``, ``false``), as on main, and with *skip_blank* not if it is blank once stripped either."""
-    return bool(each) and not (skip_blank and not str(each).strip())
-
-
-def str_dict_skip(key: Any, value: Any, *, skip_blank: bool = False) -> str:
-    """Why ``_parse_str_dict`` skips an entry, in words, or ``""`` if it keeps it: an entry whose raw key or
-    value is falsy (null, empty, ``0``, ``false``) is skipped, as on main, and a whitespace-only one is kept as
-    ``""``. With *skip_blank*, one that is blank once stripped is skipped too. The one place that judges it,
-    for the model and for ``positions.read_maps``."""
-    for what, each in (("key", key), ("value", value)):
-        if not _keeps(each, skip_blank):
-            if each is None:
-                return f"its {what} is null"
-            if each:  # truthy, so blank once stripped
-                return f"its {what} is blank"
-            empty = isinstance(each, (str, bytes, list, dict, tuple, set, frozenset))
-            return f"its {what} is empty" if empty else f"its {what} is `{each}`"
-    return ""
-
-
-def str_dict_entry(key: Any, value: Any, *, skip_blank: bool = False) -> tuple[str, str] | None:
-    """What ``_parse_str_dict`` makes of one raw entry, or None when it skips it (``str_dict_skip``): the key
-    and the value, stripped."""
-    if not (_keeps(key, skip_blank) and _keeps(value, skip_blank)):
-        return None
-    return str(key).strip(), str(value).strip()
-
-
-def _parse_str_dict(raw: Any, *, skip_blank: bool = False) -> dict[str, str]:
-    """Parse a dict with string keys and values, stripped (``str_dict_entry``). With *skip_blank*, used for
-    ``translations`` only, an entry that is blank once stripped is skipped, before it can overwrite a sibling
-    written differently (``fr`` and ``' fr'``); ``field_types`` keeps a blank description, which is a
-    declaration. The last of the entries kept stays: of two keys that strip alike, and, as YAML's reader
-    resolves it, of an exact duplicate key. The validator reports the others as
-    ``ldv-frontmatter-key-duplicate`` (#126)."""
-    if not isinstance(raw, dict):
-        return {}
-    parsed: dict[str, str] = {}
-    for k, v in raw.items():
-        entry = str_dict_entry(k, v, skip_blank=skip_blank)
-        if entry is not None:
-            parsed[entry[0]] = entry[1]
-    return parsed
-
-
 # ---------------------------------------------------------------------------
 # Factory functions — safe construction from untrusted dicts
 # ---------------------------------------------------------------------------
@@ -457,7 +371,7 @@ def _parse_str_dict(raw: Any, *, skip_blank: bool = False) -> dict[str, str]:
 def normalise_text(kind: str, value: Any) -> str:
     """A block's text. A code block's is literal source, indentation
     included. A block quote keeps a leading blank line, which decides whether
-    it is a drafting note (§15.6). The rule ``block_from_dict`` applies, and the
+    it is a drafting note (§T6). The rule ``block_from_dict`` applies, and the
     parser where it builds a quote or an HTML block (#110)."""
     text = str(value or "")
     if kind == "code":
@@ -563,7 +477,7 @@ def section_from_dict(data: dict[str, Any] | None) -> Section:
     """Construct a Section from a dict."""
     payload = data or {}
     return Section(
-        title=normalise_title(payload.get("title")),
+        title=DEFAULT_SECTION_TITLE if payload.get("title") is None else heading_text(str(payload["title"])),
         level=max(1, min(6, int(payload.get("level") or 1))),
         identifier=normalise_field(payload.get("identifier")),
         blocks=[block_from_dict(b) for b in list(payload.get("blocks") or [])],
@@ -571,140 +485,95 @@ def section_from_dict(data: dict[str, Any] | None) -> Section:
     )
 
 
-#: The keys of a party object that are its fields (§3.4, §3.5). Any other
-#: key is a custom field (§3.4), and ``custom_fields`` is the list a model's
-#: dict holds them in (``document_to_dict``).
-PARTY_KEYS = frozenset({
-    "name", "label", "type", "legal_name", "identification_number", "address",
-    "date_of_birth", "representatives", "custom_fields",
-})
-
-
-def party_from_dict(data: dict[str, Any] | None) -> Party:
-    """Construct a Party from a frontmatter dict (§3.4).
-
-    Values are taken verbatim: an unknown ``type`` or a non-identifier ``name``
-    is preserved, and a missing ``type`` stays empty even though §3.4 requires
-    it, so the validator reports party-type-invalid or side-party-name-format
-    (§16.6) instead of the model silently repairing the document. A key that
-    is none of its fields (``PARTY_KEYS``) is a custom field (§3.4), when its
-    value is one (not a list or a mapping) — an empty key too, a row whose
-    label is not yet written; so is each entry of a ``custom_fields`` list,
-    the form a model's dict holds them in.
-    """
-    payload = data or {}
-    custom = [
-        CustomField(label=normalise_field(cf.get("label")), value=normalise_field(cf.get("value")))
-        for cf in list(payload.get("custom_fields") or [])
-        if isinstance(cf, dict)
-    ]
+def _texts_and_rest(
+    payload: Mapping[str, Any], names: tuple[str, ...], source: bool = False
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """The fields *names* of a frontmatter map that hold a text, and everything
+    else in it: its other fields (§3.7), and those of *names* that hold
+    something other than a text. The ``fields`` entry of a model's own dict
+    (``document_to_dict``), not of a parsed *source*, is merged into the latter."""
+    texts: dict[str, str] = {}
+    rest: dict[str, Any] = {}
     for key, value in payload.items():
-        label = "" if key is None else str(key).strip()
-        if label not in PARTY_KEYS and not isinstance(value, (dict, list)):
-            custom.append(CustomField(label=label, value="" if value is None else str(value).strip()))
-
-    return Party(
-        name=normalise_field(payload.get("name")),
-        label=normalise_field(payload.get("label")),
-        type=normalise_field(payload.get("type")),
-        legal_name=normalise_field(payload.get("legal_name")),
-        identification_number=normalise_field(payload.get("identification_number")),
-        address=normalise_field(payload.get("address")),
-        date_of_birth=normalise_field(payload.get("date_of_birth")),
-        representatives=[
-            Representative(name=normalise_field(r.get("name")), title=normalise_field(r.get("title")))
-            for r in list(payload.get("representatives") or [])
-            if isinstance(r, dict)
-        ],
-        custom_fields=custom,
-    )
+        if key == "fields" and isinstance(value, dict) and not source:
+            rest.update(value)
+        elif key in names and not isinstance(value, (dict, list)):
+            texts[key] = "" if value is None else str(value)
+        else:
+            rest[str(key)] = value
+    return texts, rest
 
 
-def side_from_dict(data: dict[str, Any] | None) -> Side:
-    """Construct a Side and its parties from a frontmatter dict (§3.3).
-
-    A non-identifier side name is preserved verbatim so the validator can
-    report side-party-name-format (§16.6) instead of a silent repair.
-    """
-    payload = data or {}
-
-    return Side(
-        name=normalise_field(payload.get("name")),
-        label=normalise_field(payload.get("label")),
-        parties=[
-            party_from_dict(p)
-            for p in list(payload.get("parties") or [])
-            if isinstance(p, dict)
-        ],
-    )
+def _maps(rest: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    """Take the list of maps *key* out of *rest*; a value of another form stays there."""
+    value = rest.get(key)
+    if value is None or (isinstance(value, list) and all(isinstance(entry, dict) for entry in value)):
+        rest.pop(key, None)
+        return value or []
+    return []
 
 
-def metadata_from_dict(data: dict[str, Any] | None) -> Metadata:
-    """Construct Metadata from a parsed frontmatter dict (§3)."""
-    payload = data or {}
+def _amends(payload: Mapping[str, Any], source: bool = False) -> Amends:
+    texts, rest = _texts_and_rest(payload, ("title", "file"), source)
+    return Amends(**texts, fields=rest)
 
-    # Tags (accept comma-separated string or list)
-    tags = payload.get("tags") or []
-    if isinstance(tags, str):
-        tags = [part.strip() for part in tags.split(",")]
 
-    # Sides (§3.3). Absent or malformed, the validator reports sides-absent.
-    raw_sides = payload.get("sides")
-    sides: list[Side] = (
-        [side_from_dict(s) for s in raw_sides if isinstance(s, dict)]
-        if isinstance(raw_sides, list)
-        else []
-    )
+def _attachment(payload: Mapping[str, Any], source: bool = False) -> Attachment:
+    texts, rest = _texts_and_rest(payload, ("id", "number", "title", "file", "when"), source)
+    return Attachment(**texts, fields=rest)
 
-    # Amends
-    raw_amends = payload.get("amends")
-    amends = (
-        Amends(title=normalise_field(raw_amends.get("title")), file=normalise_field(raw_amends.get("file")))
-        if isinstance(raw_amends, dict)
-        else None
-    )
-    raw_supersedes = payload.get("supersedes")
-    supersedes: str | Amends = (
-        Amends(title=normalise_field(raw_supersedes.get("title")), file=normalise_field(raw_supersedes.get("file")))
-        if isinstance(raw_supersedes, dict)
-        else normalise_field(raw_supersedes)
-    )
 
-    # Attachments
-    attachments = [
-        Attachment(
-            id=normalise_field(a.get("id")),
-            title=normalise_field(a.get("title")),
-            file=normalise_field(a.get("file")),
-            when=normalise_field(a.get("when")),
-        )
-        for a in (payload.get("attachments") or [])
-        if isinstance(a, dict)
-    ]
+_PARTY_TEXTS = ("id", "legal_name", "side", "type", "address", "identification_number", "date_of_birth")
 
+
+def party_from_dict(data: Mapping[str, Any] | None, source: bool = False) -> Party:
+    """Construct a Party from a frontmatter map (§3.4). Values are taken as they
+    are: a ``signs`` that is neither ``true`` nor ``false`` is kept in ``fields``
+    for the validator to report (metadata-form-invalid)."""
+    texts, rest = _texts_and_rest(data or {}, _PARTY_TEXTS, source)
+    signs = rest.get("signs")
+    if signs in (None, True, False, "true", "false", ""):
+        rest.pop("signs", None)
+    representatives = []
+    for entry in _maps(rest, "representatives"):
+        person, others = _texts_and_rest(entry, ("name", "title"), source)
+        representatives.append(Representative(**person, fields=others))
+    return Party(**texts, signs=signs not in (False, "false"), representatives=representatives, fields=rest)
+
+
+def metadata_from_dict(data: Mapping[str, Any] | None, *, source: bool = False) -> Metadata:
+    """Construct Metadata from the dict ``document_to_dict`` gives, or, with
+    *source*, from the map of a parsed frontmatter (§3), in which ``fields`` is a
+    key like any other and a ``questions`` key without a value still declares
+    questions (§T1.1)."""
+    texts, rest = _texts_and_rest(data or {}, ("title", "subtitle", "legaldown", "language", "authoritative"), source)
+    questions = rest.pop("questions", None)
+    if source:
+        questions = {} if questions is None and "questions" in (data or {}) else questions
+    else:
+        rest.pop("frontmatter_absent", None)  # (describes a parsed source: only ``parse`` sets it)
+    translations = rest.get("translations")
+    if translations is None or (
+        isinstance(translations, dict) and not any(isinstance(v, (dict, list)) for v in translations.values())
+    ):
+        rest.pop("translations", None)
+        translations = {str(k): "" if v is None else str(v) for k, v in (translations or {}).items()}
+    else:
+        translations = {}
+    amends = rest.get("amends")
+    if amends is None or isinstance(amends, dict):
+        rest.pop("amends", None)
     return Metadata(
         # No default title: a missing title is a validation error (§16.6,
         # title-missing); app flows that create fresh documents supply one.
-        title=normalise_field(payload.get("title")),
-        legaldown=normalise_field(payload.get("legaldown")),
-        subtitle=normalise_field(payload.get("subtitle")),
-        version=normalise_field(payload.get("version")),
-        document_type=normalise_field(payload.get("document_type"), "contract"),
-        effective_date=normalise_field(payload.get("effective_date")),
-        field_types=_parse_str_dict(payload.get("field_types")),
-        governing_law=normalise_field(payload.get("governing_law")),
-        language=normalise_field(payload.get("language")),
-        include_signatures=_to_bool(payload.get("include_signatures"), default=True),
-        tags=_clean_list(list(tags)),
-        sides=sides,
-        translations=_parse_str_dict(payload.get("translations"), skip_blank=True),
-        authoritative=normalise_field(payload.get("authoritative")),
-        adopted_by=normalise_field(payload.get("adopted_by")),
-        adoption_date=normalise_field(payload.get("adoption_date")),
-        supersedes=supersedes,
-        amends=amends,
-        attachments=attachments,
-        questions=payload.get("questions"),
+        title=texts.pop("title", ""),
+        **texts,
+        parties=[party_from_dict(p, source) for p in _maps(rest, "parties")],
+        translations=translations,
+        amends=_amends(amends, source) if isinstance(amends, dict) else None,
+        attachments=[_attachment(a, source) for a in _maps(rest, "attachments")],
+        questions=questions,
+        fields=rest,
     )
 
 
@@ -719,12 +588,6 @@ def document_from_dict(data: dict[str, Any] | None) -> Document:
     )
 
 
-def frontmatter_message(error: BaseException) -> str:
-    """The text of the frontmatter-invalid-yaml diagnostic for *error*, one for
-    validation and assembly alike (#43): what is wrong, on one line. Where it
-    is wrong is the diagnostic's own ``line``, so the message holds no position
-    of its own and none of the snippet the YAML reader draws."""
-    return f"The frontmatter cannot be read: {error}"
 
 
 def _check_frontmatter_read(document: Document) -> None:
@@ -737,7 +600,7 @@ def _check_frontmatter_read(document: Document) -> None:
     its traceback at each raise and tie it to the frames that raised it."""
     error = document.frontmatter_error
     if error is not None:
-        from .parser import FrontmatterError  # the parser builds on this module
+        from .frontmatter import FrontmatterError
 
         raise FrontmatterError(str(error), getattr(error, "line", None)) from error
 
@@ -757,29 +620,16 @@ def document_to_dict(document: Document) -> dict[str, Any]:
 
 
 def empty_document() -> Document:
-    """A new document with starter content to edit: a provider and a client
-    side, a definitions section and a scope section. Not a blank document:
+    """A new document with starter content to edit: a provider and a client,
+    a definitions section and a scope section. Not a blank document:
     ``Document()`` is one, with nothing in it but default metadata."""
     return Document(
         metadata=Metadata(
             title="Untitled Agreement",
             language="en",
-            include_signatures=True,
-            sides=[
-                Side(
-                    name="providers", label="Providers",
-                    parties=[Party(
-                        name="provider-llc", label="Provider",
-                        type="legal_entity", legal_name="Provider LLC",
-                    )],
-                ),
-                Side(
-                    name="clients", label="Clients",
-                    parties=[Party(
-                        name="client-llc", label="Client",
-                        type="legal_entity", legal_name="Client LLC",
-                    )],
-                ),
+            parties=[
+                Party(id="provider", type="legal_entity", legal_name="Provider LLC", side="Provider"),
+                Party(id="client", type="legal_entity", legal_name="Client LLC", side="Client"),
             ],
         ),
         sections=[

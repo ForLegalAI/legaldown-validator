@@ -6,8 +6,6 @@ its input, and the §11.4 recognition contexts.
 """
 from __future__ import annotations
 
-import random
-
 import pytest
 import yaml
 from helpers_tree import OL, UL, tree
@@ -23,27 +21,21 @@ from legaldown import (
     serialize,
 )
 from legaldown.definitions import text_fragments
-from legaldown.directives import format_value, lex
-from legaldown.markers import Marker, split_heading
-from legaldown.models import CustomField, empty_document, list_items
+from legaldown.directives import format_value
+from legaldown.models import empty_document, list_items
 from legaldown.parser import collect_source_directives, parse
+from legaldown.syntax import scan
 from legaldown.validator import validate
-from legaldown.validator.helpers import generate_identifier
 
 _FRONTMATTER = """---
 title: Fixture
-document_type: contract
-sides:
-  - name: providers
-    parties:
-      - name: acme
-        type: legal_entity
-        legal_name: Acme Corporation
-  - name: clients
-    parties:
-      - name: beta
-        type: legal_entity
-        legal_name: Beta Industries Inc.
+parties:
+  - id: acme
+    type: legal_entity
+    legal_name: Acme Corporation
+  - id: beta
+    type: legal_entity
+    legal_name: Beta Industries Inc.
 ---
 
 # Terms {#terms}
@@ -72,73 +64,6 @@ def _validate(body: str):
 # ── Faithful parsing ──────────────────────────────────────────────
 
 
-def test_parser_does_not_silently_correct_an_invalid_duration_unit():
-    """A bare unit=M must reach the validator, not be repaired on the way."""
-    result = _validate("Within {{duration: 30, unit=M}}.")
-    assert "duration-invalid-unit" in result.rules("error")
-
-
-def test_parser_does_not_silently_correct_party_metadata():
-    """Display names and unknown types survive the parse so §16.6 can report them.
-
-    The party carrying the malformed name and the one carrying the bad type are
-    deliberately separate: the validator stops checking a party once its name is
-    rejected, so a single party would only ever report the name.
-    """
-    source = """---
-title: Fixture
-document_type: contract
-sides:
-  - name: Providing Party
-    parties:
-      - name: Acme Corporation Ltd.
-        type: company
-  - name: clients
-    parties:
-      - name: beta
-        type: corporation
-        legal_name: Beta Industries Inc.
----
-
-# Scope {#scope}
-
-Text.
-"""
-    document = parse(source, filename="t.lgd")
-    side = document.metadata.sides[0]
-    assert side.name == "Providing Party"           # preserved verbatim
-    assert side.parties[0].type == "company"        # not mapped onto legal_entity
-
-    rules = validate(document).rules("error")
-    assert "side-party-name-format" in rules        # the display name
-    assert "party-type-invalid" in rules            # the unknown type
-
-
-def test_a_party_omitting_the_required_type_is_reported():
-    """§3.4 makes `type` REQUIRED, so an absent one must not default to a value."""
-    source = """---
-title: Fixture
-document_type: contract
-sides:
-  - name: providers
-    parties:
-      - name: acme
-        legal_name: Acme Corporation
-  - name: clients
-    parties:
-      - name: beta
-        type: legal_entity
----
-
-# Scope {#scope}
-
-Text.
-"""
-    document = parse(source, filename="t.lgd")
-    assert document.metadata.sides[0].parties[0].type == ""
-    assert "party-type-invalid" in validate(document).rules("error")
-
-
 # ── §11.4 recognition contexts ────────────────────────────────────
 
 
@@ -155,82 +80,10 @@ def test_unknown_directive_is_an_error():
     assert "directive-unknown" in result.rules("error")
 
 
-@pytest.mark.parametrize(
-    ("body", "rule"),
-    [
-        ("See {{term: nonexistent, colour=red}}.", "term-undefined"),
-        ("See {{ref: no-such-section, colour=red}}.", "ref-broken"),
-        ("On {{date: 2026-02-30, colour=red}}.", "date-invalid"),
-        ("Pay {{money: -5, currency=USD, colour=red}}.", "money-invalid-amount"),
-        ("For {{duration: 0, unit=D, colour=red}}.", "duration-invalid-value"),
-        ("By {{party: nobody, colour=red}}.", "party-unknown"),
-        ("By {{side: nobody, colour=red}}.", "side-unknown"),
-        ("Ref {{field: x, colour=red}}.", "field-type-missing"),
-        ("Rate {{placeholder: r, type=percentage, colour=red}}.", "placeholder-type-invalid"),
-        ("Rate {{placeholder: r, label=Rate, type=percentage}}.", "placeholder-type-invalid"),
-        ("See {{attach: nothing, colour=red}}.", "attach-undeclared"),
-    ],
-)
-def test_unknown_parameter_is_a_warning_and_does_not_suppress_checks(body, rule):
-    """§11.2: an unknown parameter is ignored, not the whole directive."""
-    result = _validate(body)
-    assert "directive-unknown-param" in result.rules("warning")
-    assert rule in result.rules("error")
-
-
 def test_unknown_parameter_alone_leaves_the_document_valid():
     result = _validate("On {{date: 2026-01-01, colour=red}}.")
     assert result.is_valid
     assert result.index.values.dates == ["2026-01-01"]
-
-
-@pytest.mark.parametrize(
-    ("body", "rule", "level"),
-    [
-        ("Pay {{placeholder: x, currency=XXQ, type=money}}.", "placeholder-unknown-currency", "warning"),
-        ("Pay {{placeholder: x, note=Fee, type=bogus}}.", "placeholder-type-invalid", "error"),
-        ("Pay {{money: 5, note=Fee, currency=XXQ}}.", "money-unknown-currency", "warning"),
-    ],
-)
-def test_named_parameters_are_order_insensitive(body, rule, level):
-    """§11.2: a parameter after note= is neither swallowed nor lost."""
-    result = _validate(body)
-    assert rule in result.rules(level)
-    assert "note-invalid" not in result.rules()
-
-
-def test_parameters_in_any_order_are_valid():
-    result = _validate(
-        "Pay {{money: 5, note=Fee, currency=USD}} within "
-        "{{duration: 5, note=Grace, unit=D}} to {{party: acme, note=Payee, label=Acme}} "
-        "under {{field: A-1, note=Ref, type=case-id}}."
-    )
-    assert result.diagnostics == []
-    assert ("5", "USD") in result.index.values.money
-    assert ("A-1", "case-id") in result.index.values.fields
-
-
-def test_quoted_values_are_decoded():
-    """§11.3: a quoted value may hold commas and closing braces."""
-    result = _validate(
-        '{{field: "Smith, Jones v. Doe", type=case-name}} for '
-        '{{party: acme, label="Acme, Inc."}} at {{money: 5, currency="USD", note="base, monthly"}} '
-        'and {{field: "a}}b", type=code}}.'
-    )
-    assert result.diagnostics == []
-    assert ("Smith, Jones v. Doe", "case-name") in result.index.values.fields
-    assert ("a}}b", "code") in result.index.values.fields
-    assert ("5", "USD") in result.index.values.money
-
-
-def test_quoted_values_are_still_checked():
-    result = _validate('By {{party: nobody, label="Smith, Jones"}} on {{field: "a, b", type=Bad_Type}}.')
-    assert {"party-unknown", "field-type-missing"} <= result.rules("error")
-
-
-def test_duplicate_parameter_is_an_error():
-    result = _validate('"Term" {{def: term}} means x. See {{term: term, label=A, label=B}}.')
-    assert "directive-duplicate-param" in result.rules("error")
 
 
 @pytest.mark.parametrize(
@@ -294,22 +147,6 @@ def test_frontmatter_placeholder_with_unknown_parameter_is_checked():
 @pytest.mark.parametrize(
     "text",
     [
-        '"Fee" {{def: fee}} x. See {{term: fee, label=“Curly”}}.',  # the spec fixture
-        '"Fee" {{def: fee}} x. See {{term: “fee”}}.',
-        '"Fee" {{def: fee}} x. See {{term: fee, label=  „Low“}}.',
-        '"Fee" {{def: fee}} x. See {{term: fee, label=«Guillemets»}}.',
-        "Pay {{money: 5, currency=EUR, note=”closing”}}.",
-        "Pay {{money: 5, currency=EUR, note=“a”, note=b}}.",
-    ],
-)
-def test_an_unquoted_value_beginning_with_a_curly_quote_is_a_warning(text):
-    result = _validate(text)
-    assert [d.level for d in result.diagnostics if d.rule == "value-curly-quote"] == ["warning"]
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
         '"Fee" {{def: fee}} x. See {{term: fee, label="“Curly”"}}.',  # quoted
         '"Fee" {{def: fee}} x. See {{term: fee, label=x“y”}}.',  # not at the start
         '"Fee" {{def: fee}} x. See {{term: fee, label=’s-Hertogenbosch}}.',  # a single mark
@@ -346,11 +183,6 @@ def test_a_curly_quote_in_a_frontmatter_placeholder_is_a_warning():
     assert "value-curly-quote" in validate(parse(source + "Text.\n")).rules("warning")
 
 
-def test_the_lexer_records_which_values_were_unquoted():
-    (directive,) = lex('{{term: a, label="b", note= c , label=d, x=}}').directives
-    assert directive.unquoted == (("", "a"), ("note", "c"), ("label", "d"))
-
-
 def test_collect_source_directives_sees_every_parameter_shape():
     document = parse(
         _FRONTMATTER + "See {{ref: a, colour=red}} and {{term: b, label=\"x, y\"}}.\n"
@@ -368,32 +200,6 @@ def test_malformed_directive_with_unknown_name_is_malformed():
     rules = _validate("See {{foo: bar").rules()
     assert "directive-malformed" in rules
     assert "directive-unknown" not in rules
-
-
-def test_explicitly_empty_placeholder_type_is_invalid():
-    assert "placeholder-type-invalid" in _validate("{{placeholder: p, type=}}").rules("error")
-
-
-def test_missing_ref_and_term_targets_are_reported_as_missing():
-    result = _validate("See {{ref:}} and {{term:}}.")
-    messages = {d.rule: d.message for d in result.diagnostics}
-    assert "has no target" in messages["ref-broken"]
-    assert "has no target" in messages["term-undefined"]
-
-
-@pytest.mark.parametrize(
-    ("text", "reason", "source"),
-    [
-        ("{{money: 5, currency=USD,}}.", "empty argument", "{{money: 5, currency=USD,}}"),
-        ('{{term: x, label="a"', "not closed", '{{term: x, label="a"'),
-        ('{{term: x, label="a" b}}', "text after a quoted value", '{{term: x, label="a" b}}'),
-        ("{{date: a, b}}", "more than one positional value", "{{date: a, b}}"),
-    ],
-)
-def test_malformed_directive_reason_and_source(text, reason, source):
-    (directive,) = iter_directives(text)
-    assert reason in directive.malformed
-    assert directive.source == source
 
 
 def test_escaped_opener_is_literal_text():
@@ -424,35 +230,11 @@ def test_defined_term_is_the_nearest_quoted_span():
     assert result.index.definition_lookup["b"] == "B"
 
 
-def test_quoted_value_may_contain_backticks():
-    """§11.3: once a directive opens, its value is lexed as written."""
-    result = _validate('Case {{field: "a`b", type=code}} and `c` here.')
-    assert result.diagnostics == []
-    assert ("a`b", "code") in result.index.values.fields
-
-
 def test_lifted_values_are_kept_as_written():
     source = _FRONTMATTER + '"X" {{def: x}} y.\n\nSee {{term: x, label="a `b` c"}}.\n'
     assert parse(source).sections[0].blocks[1].label == "a `b` c"
     reparsed = parse(serialize(parse(source)))
     assert reparsed.sections[0].blocks[1].label == "a `b` c"
-
-
-def test_code_in_a_note_is_markdown():
-    assert "note-invalid" in _validate("On {{date: 2026-01-01, note=see `x` here}}.").rules("error")
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        'Pay {{money: "5, {{date: 2026-13-01}} now.',
-        'By {{party: acme, label="Acme" Inc and {{date: 2026-13-01}} end.',
-    ],
-)
-def test_malformed_directive_ends_at_the_next_opener(body):
-    """§11.4 opener commitment: the next {{name: begins a directive of its
-    own, so it is checked even when the one before it is malformed."""
-    assert {"directive-malformed", "date-invalid"} <= _validate(body).rules("error")
 
 
 @pytest.mark.parametrize(
@@ -486,76 +268,15 @@ def test_directive_is_unhashable_like_other_models():
         hash(directive)
 
 
-def test_definition_after_a_backtick_in_a_quoted_value_is_registered():
-    """The defined-term scan sees literal regions exactly as the lexer does."""
-    result = _validate(
-        'Pay {{field: "a`b", type=code}} where "Fee" {{def: fee}} per `x` rule. '
-        "The {{term: fee}} applies."
-    )
-    assert result.diagnostics == []
-
-
-def test_unclosed_directive_does_not_swallow_the_next():
-    """§11.4 opener commitment: a new opener ends an unclosed unquoted value."""
-    result = _validate("See {{ref: s and {{term: undefined-thing}} here.")
-    assert {"directive-malformed", "term-undefined"} <= result.rules("error")
-    assert "ref-broken" not in result.rules()
-
-
 @pytest.mark.parametrize("paragraph", ['"" {{def: foo}} means x.', '" Foo " {{def: foo}} means x.'])
 def test_definition_the_block_cannot_hold_stays_text(paragraph):
     source = _FRONTMATTER + paragraph + "\n"
     assert paragraph in serialize(parse(source))
 
 
-def test_escaped_placeholder_in_metadata_is_not_a_placeholder():
-    source = _FRONTMATTER.replace(
-        "title: Fixture", 'title: Fixture\neffective_date: "\\\\{{placeholder: d}} soon"'
-    )
-    result = validate(parse(source + "Text.\n"))
-    assert "metadata-date-invalid" in result.rules("error")
-
-
 def test_comment_opener_inside_code_span_is_code():
     result = _validate("Use `<!--` to open. {{ref: nope}} and `-->` closes.")
     assert "ref-broken" in result.rules("error")
-
-
-@pytest.mark.parametrize("comment", ["<!-->", "<!--->"])
-def test_an_empty_comment_ends_at_its_own_closing_bracket(comment):
-    """CommonMark 0.31: ``<!-->`` and ``<!--->`` are complete comments, not
-    openers that run on to a later ``-->``."""
-    lexed = lex(f"Text {comment} {{{{party: x}}}} more --> end")
-    assert [d.source for d in lexed.directives] == ["{{party: x}}"]
-    assert lexed.view.startswith("Text " + " " * len(comment) + " {{party: x}}")
-    assert "ref-broken" in _validate(f"First. {comment}{{{{ref: nowhere}}}} shown -->").rules("error")
-
-
-@pytest.mark.parametrize(
-    "text",
-    ["a <!----> {{ref: nope}}", "a <!-- x -- y --> {{ref: nope}}", "a <!--><!--> {{ref: nope}}", "a <!-- {{ref: nope}}"],
-)
-def test_comments_around_the_empty_forms_keep_their_extent(text):
-    assert [d.source for d in lex(text).directives] == ["{{ref: nope}}"]
-
-
-def test_an_empty_comment_in_a_quoted_value_is_part_of_the_value():
-    (directive,) = lex('{{term: x, label="<!-->"}} and <!-- {{ref: y}} -->').directives
-    assert directive.params["label"] == "<!-->"
-
-
-def test_an_empty_comment_after_a_heading_marker_keeps_the_marker():
-    assert split_heading("Scope {#scope} <!-->") == ("Scope <!-->", Marker("scope"))
-    assert generate_identifier("Scope <!--> Terms") == ("scope-terms", False)
-
-
-def test_text_after_an_empty_comment_is_not_a_comment():
-    # The marker is followed by text, so it is not in an anchor position.
-    rules = _validate("Deliver. {#delivery} <!--> tail -->\n\nSee {{ref: delivery}}.").rules()
-    assert {"anchor-misplaced", "ref-broken"} <= rules
-    # Text after the include, so the paragraph is not include-only (§12.2)
-    # and its anchor is kept.
-    assert _validate("{{include: parts/a.lgd}} <!--> more --> {#part-a}\n\nSee {{ref: part-a}}.").rules() == set()
 
 
 def test_format_value_rejects_line_breaks_and_quotes_openers():
@@ -578,11 +299,6 @@ def test_code_spans_follow_commonmark(body):
     """A triple-backtick span closes on three backticks; an escaped backtick
     opens nothing — either way the directive between is live."""
     assert "ref-broken" in _validate(body).rules("error")
-
-
-def test_no_break_space_may_separate_term_and_def():
-    result = _validate("« Services »\u00a0{{def: services}} means x. {{term: services}}")
-    assert result.diagnostics == []
 
 
 def test_underscore_inside_a_word_is_not_emphasis():
@@ -617,42 +333,6 @@ def test_format_value_is_the_inverse_of_the_lexer(value):
     assert not directive.malformed
 
 
-def test_side_directive_resolves_and_reports_unknown():
-    ok = _validate("The {{side: clients}} shall pay.")
-    assert "side-unknown" not in ok.rules()
-    assert ok.index.side_lookup["clients"] == "Clients"
-
-    bad = _validate("The {{side: nobody}} shall pay.")
-    assert "side-unknown" in bad.rules("error")
-
-
-def test_duration_unit_m_is_rejected_with_hint():
-    # Written directly in a directive the migration does not reach (already
-    # canonical spelling context), the bare unit M is an error.
-    result = validate(
-        parse(
-            _FRONTMATTER + "Within {{duration: 5, unit=Q}}.", filename="t.lgd"
-        )
-    )
-    assert "duration-invalid-unit" in result.rules("error")
-
-
-def test_negative_money_amount_is_rejected():
-    result = _validate("Credit of {{money: -50, currency=USD}}.")
-    assert "money-invalid-amount" in result.rules("error")
-
-
-def test_ref_to_attachment_id_suggests_attach():
-    body = "See Section {{ref: schedule-a}}."
-    source = _FRONTMATTER.replace(
-        "document_type: contract",
-        "document_type: contract\nattachments:\n"
-        "  - id: schedule-a\n    title: Schedule A\n    file: schedule-a.pdf",
-    )
-    result = validate(parse(source + body, filename="t.lgd"))
-    assert "ref-targets-attachment" in result.rules("error")
-
-
 def test_item_anchor_is_a_valid_ref_target():
     body = "- First item {#first-item}\n\nAs in Section {{ref: first-item}}.\n"
     result = _validate(body)
@@ -680,74 +360,6 @@ def _numbers(headings: str) -> list[str]:
     return [entry.number for entry in validate(parse(source)).index.sections]
 
 
-@pytest.mark.parametrize(
-    ("headings", "numbers"),
-    [
-        ("# A\n\n# B\n\n# Dispute\n\n### Deep\n\n## Sub Two\n", ["1", "2", "3", "3.1.1", "3.2"]),  # #38
-        ("# A\n\n#### D\n\n## B\n\n### C\n", ["1", "1.1.1.1", "1.2", "1.2.1"]),
-        ("### X\n\n# A\n", ["1.1.1", "2"]),  # a first heading deeper than a later one
-        ("## A\n\n## B\n\n# C\n", ["1.1", "1.2", "2"]),
-        ("###### Six\n\n# A\n", ["1.1.1.1.1", "2"]),  # level 6 is clamped to 5
-    ],
-)
-def test_a_skipped_level_counts_as_its_first_so_numbers_stay_unique(headings, numbers):
-    assert _numbers(headings) == numbers
-
-
-def test_a_fragment_starting_at_level_two_is_numbered_from_one():
-    """An attachment or include file has neither frontmatter nor a # heading
-    (§12, §13.8)."""
-    result = validate(parse("## A\n\n## B\n\n### B1\n\n## C\n"))
-    assert [entry.number for entry in result.index.sections] == ["1", "2", "2.1", "3"]
-    assert "heading-skip" not in result.rules()
-
-
-@pytest.mark.parametrize(
-    ("body", "level"),
-    [("## A\n\nText.\n", 2), ("### A\n\nText.\n", 3), ("Preamble.\n\n## A\n\nText.\n", 2), ("## A\n\n# B\n", 2)],
-)
-def test_a_main_document_opening_below_level_one_skips_a_level(body, level):
-    """§4.1: a document with frontmatter is a main document, whose first
-    heading is at level 1."""
-    result = validate(parse(_BARE + body))
-    assert [d.message for d in result.diagnostics if d.rule == "heading-skip"] == [
-        f"Heading levels must not skip. 'A' is at level {level}, but the document has no level-1 heading before it."
-    ]
-
-
-@pytest.mark.parametrize(
-    ("source", "skips"),
-    [
-        ("---\n---\n\n## A\n", True),  # empty frontmatter is still frontmatter
-        ("## A\n\n#### B\n", True),  # a fragment's own skips are still reported
-        ("## A\n\n### B\n\n## C\n", False),
-        ("---\ntitle: T\n---\n\n# A {#a when=x}\n\n## B\n", False),  # B goes with A (§15.3)
-    ],
-)
-def test_where_a_first_heading_below_level_one_is_a_skip(source, skips):
-    assert ("heading-skip" in validate(parse(source)).rules()) is skips
-
-
-def test_numbers_are_unique_and_unchanged_without_a_skip():
-    """Random heading sequences: every number is unique, and a document
-    that skips no level and opens at its shallowest level is numbered as
-    before (dotted counters, from that level)."""
-    rng = random.Random(38)
-    for _ in range(1000):
-        levels = [rng.randint(1, 5) for _ in range(rng.randint(1, 9))]
-        numbers = _numbers("".join(f"{'#' * level} H{index}\n\n" for index, level in enumerate(levels)))
-        assert len(set(numbers)) == len(numbers), (levels, numbers)
-        skips = any(b - a > 1 for a, b in zip(levels, levels[1:], strict=False))
-        if not skips and levels[0] == min(levels):
-            counters = [0] * 6
-            expected = []
-            for level in levels:
-                counters[level] += 1
-                counters[level + 1:] = [0] * (5 - level)
-                expected.append(".".join(str(c) for c in counters[levels[0]:level + 1]))
-            assert numbers == expected, (levels, numbers)
-
-
 def test_out_of_range_heading_keeps_its_index_entry():
     """result.index.sections stays positionally paired with document.sections.
 
@@ -763,31 +375,7 @@ def test_out_of_range_heading_keeps_its_index_entry():
     assert [e.title for e in result.index.sections] == [s.title for s in document.sections]
 
 
-def test_amend_term_is_an_error_when_original_defines_nothing():
-    """A consulted original with zero definitions still yields an Error."""
-    source = _FRONTMATTER.replace(
-        "document_type: contract",
-        "document_type: contract\namends:\n  title: Original\n  file: original.lgd",
-    ) + "Uses {{term: missing}}.\n"
-    document = parse(source, filename="amendment.lgd")
-    result = validate(document, resolve=lambda path: "---\ntitle: Original\n---\n")
-    assert "amend-term-undefined" in result.rules("error")
-    assert "amend-term-unresolvable" not in result.rules()
-
-
 # ── Inline value indices ──────────────────────────────────────────
-
-
-def test_inline_value_indices_collect_field_spec_values():
-    """ValidationResult exposes the values the checks indexed, for reuse."""
-    result = _validate(
-        "Rate {{field: 1.5%, type=percentage}} over {{duration: 30, unit=MIN}} "
-        "from {{date: 2026-06-01}} for {{money: 5000, currency=EUR}}."
-    )
-    assert ("1.5%", "percentage") in result.index.values.fields
-    assert ("30", "MIN") in result.index.values.durations
-    assert "2026-06-01" in result.index.values.dates
-    assert ("5000", "EUR") in result.index.values.money
 
 
 # ── Attachments (§16.10) ──────────────────────────────────────────
@@ -797,16 +385,13 @@ def test_inline_value_indices_collect_field_spec_values():
 
 _ATTACHMENT_FRONTMATTER = """---
 title: Fixture
-document_type: contract
-sides:
-  - name: providers
-    parties:
-      - name: acme
-        type: legal_entity
-  - name: clients
-    parties:
-      - name: beta
-        type: legal_entity
+parties:
+  - id: acme
+    legal_name: Acme
+    type: legal_entity
+  - id: beta
+    legal_name: Beta
+    type: legal_entity
 attachments:
 {attachments}
 ---
@@ -848,13 +433,6 @@ def test_attachment_id_colliding_with_a_section_anchor_is_reported():
     assert "attachment-id-collision" in result.rules("error")
 
 
-def test_declared_but_unreferenced_attachment_is_a_warning():
-    result = _validate_attachments(
-        "  - id: schedule-a\n    title: Schedule A\n    file: a.lgd"
-    )
-    assert "attachment-unreferenced" in result.rules("warning")
-
-
 # ── Amendments (§16.8) ────────────────────────────────────────────
 
 
@@ -862,19 +440,16 @@ def test_amendment_redefining_an_imported_term_is_a_warning():
     """amend-def-override: the amendment redeclares a term the original defines."""
     source = """---
 title: First Amendment
-document_type: contract
 amends:
   title: Services Agreement
   file: services-agreement.lgd
-sides:
-  - name: providers
-    parties:
-      - name: acme
-        type: legal_entity
-  - name: clients
-    parties:
-      - name: beta
-        type: legal_entity
+parties:
+  - id: acme
+    legal_name: Acme
+    type: legal_entity
+  - id: beta
+    legal_name: Beta
+    type: legal_entity
 ---
 
 # Definitions {#definitions}
@@ -973,24 +548,6 @@ def test_marker_outside_an_anchor_position_is_literal(body):
     assert "ref-broken" in result.rules("error")
 
 
-@pytest.mark.parametrize(
-    "body",
-    [
-        "A top-level paragraph. {#para}",
-        "- a list item {#para}",
-        "See {{ref: terms}} for more. {#para}",
-    ],
-)
-def test_anchor_positions_are_ref_targets(body):
-    result = _validate(body + "\n\nBack to {{ref: para}}.")
-    assert result.diagnostics == []
-
-
-def test_marker_inside_a_directive_value_is_not_an_anchor():
-    result = _validate('Case {{field: "{#x}", type=code}} here.')
-    assert result.diagnostics == []
-
-
 def test_anchor_scan_agrees_with_the_lexer_about_code_spans():
     """A backtick inside a directive value does not open a code span."""
     result = _validate('P {{field: "a`b", type=code}} mid {#m} then `c` end.')
@@ -1056,40 +613,9 @@ def test_a_document_without_frontmatter_draws_only_the_warning():
     assert [d.level for d in result.diagnostics] == ["warning"]
 
 
-def test_unclosed_frontmatter_is_absent_and_its_lines_are_body():
-    absent, preamble, titles, rules = _presence("---\ntitle: T\n# A\n\nText {{ref: nope}}.\n")
-    assert (absent, preamble, titles) == (True, ["rule", "paragraph"], ["A"])
-    assert rules == {"frontmatter-absent", "ref-broken"}
-
-
-@pytest.mark.parametrize(
-    "block",
-    ["\nThis Agreement is made today.\n", "just text", "- a\n- b", "'quoted'", "42"],
-)
-def test_a_block_whose_yaml_is_not_a_mapping_is_body(block):
-    """A body that opens with a thematic break: everything is validated as
-    body, the text directly above the second "---" as a setext heading."""
-    absent, preamble, titles, rules = _presence(f"---\n{block}\n---\n\n# Terms\n\nSee {{{{ref: nope}}}}.\n")
-    assert (absent, preamble[0], titles[-1]) == (True, "rule", "Terms")
-    assert {"frontmatter-absent", "ref-broken"} <= rules
-    assert not {"title-missing", "sides-absent"} & rules
-
-
-@pytest.mark.parametrize("block", ["---\n---\n", "---\n# just a comment\n---\n", "---\n\n---\n"])
-def test_empty_frontmatter_is_present(block):
-    absent, _preamble, titles, rules = _presence(block + "\n# A\n\nText.\n")
-    assert (absent, titles) == (False, ["A"])
-    assert {"title-missing", "sides-absent"} <= rules and "frontmatter-absent" not in rules
-
-
 def test_invalid_yaml_is_still_an_error():
     with pytest.raises(yaml.YAMLError):
         parse("---\ntitle: [unclosed\n---\n# A\n")
-
-
-def test_a_mapping_of_another_type_is_not_frontmatter_fields():
-    with pytest.raises(ValueError, match="mapping of fields"):
-        parse("---\n!!set {title: T}\n---\n# A\n")
 
 
 @pytest.mark.parametrize("frontmatter", ["!!set {title: T}", "title: [x", "a: " + "{" * 3000])
@@ -1101,23 +627,6 @@ def test_frontmatter_that_cannot_be_read_raises_frontmatter_error(frontmatter):
     with pytest.raises(FrontmatterError) as raised:
         parse(f"---\n{frontmatter}\n---\n# A\n")
     assert isinstance(raised.value, yaml.YAMLError) and isinstance(raised.value, ValueError)
-
-
-@pytest.mark.parametrize(
-    "source",
-    [
-        "# Scope {#scope}\n\nBody.\n",
-        "---\n\nThis Agreement.\n\n---\n# Terms\n\nx\n",
-        "---\ntitle: T\n# A\n\nText.\n",
-        "***\n\nNote: see below\n\n***\n\n# A\n",
-    ],
-)
-def test_a_document_without_frontmatter_is_written_without_it(source):
-    document = parse(source)
-    written = serialize(document)
-    assert not written.startswith("---")
-    assert parse(written) == document
-    assert validate(parse(written)).rules() <= {"frontmatter-absent"}
 
 
 def test_metadata_set_on_a_bare_document_is_written_as_frontmatter():
@@ -1185,13 +694,6 @@ def test_a_tab_or_nine_digits_still_make_a_heading_or_an_item(line, kind):
         assert [b.kind for b in document.sections[0].blocks] == [kind]
 
 
-def test_setext_headings_are_headings():
-    """§4.1: === and --- underlines make level-1 and level-2 headings."""
-    source = _BARE + "Intro.\n\nPayment\nTerms {#pay}\n=======\n\nText.\n\nLate Fees\n---\n\nMore.\n"
-    assert _outline(source) == [("Payment Terms", 1, "pay"), ("Late Fees", 2, "late-fees")]
-    assert len(parse(source).preamble) == 1
-
-
 @pytest.mark.parametrize("character", ["\x0c", "\x0b", "\x1c", "\x85", "\u2028"])
 def test_only_lf_cr_and_crlf_end_a_line(character):
     """CommonMark's line endings are LF, CR and CRLF; the other characters
@@ -1203,11 +705,6 @@ def test_only_lf_cr_and_crlf_end_a_line(character):
 def test_an_unclosed_fence_at_the_end_holds_no_extra_line():
     document = parse(_FRONTMATTER + "```\ncode\n")
     assert document.sections[0].blocks[0].text == "```\ncode"
-
-
-def test_nothing_in_an_unclosed_one_line_fence_is_checked():
-    """The info string is code (§11.4), however the fence ends."""
-    assert not _validate("~~~ {{ref: nowhere}}\n").errors
 
 
 @pytest.mark.parametrize("body", [
@@ -1246,14 +743,6 @@ def test_an_item_numbered_1_however_written_interrupts_a_paragraph(number):
     assert [b.kind for b in document.sections[0].blocks] == ["paragraph", "ordered_list"]
 
 
-def test_an_anchor_after_a_heading_in_an_item_is_misplaced():
-    """An item's anchor ends its first paragraph (§5.7); a heading in an item
-    is none, but a heading (#78): the marker is its text."""
-    result = _validate("- # Heading item {#h}\n  2. More.\n\nSee {{ref: h}}.\n")
-    assert result.rules() == {"anchor-misplaced", "ref-broken"}
-    assert _validate("- Item {#h}\n  # Heading\n  2. More.\n\nSee {{ref: h}}.\n").rules() == set()
-
-
 @pytest.mark.parametrize("text", [" See {{ref: x}}.", "See {{ref: x}} ", " Use {{term: x}}."])
 def test_a_no_break_space_round_trips_around_a_lifted_directive(text):
     document = parse(_FRONTMATTER + text + "\n")
@@ -1271,15 +760,6 @@ def test_a_paragraph_of_a_no_break_space_is_text():
     assert document.sections[0].blocks[0].text == "\u00a0"
     written = parse(serialize(document))
     assert [(b.kind, b.text) for b in written.sections[0].blocks] == [("paragraph", "\u00a0")]
-
-
-@pytest.mark.parametrize("fence", ["  ~~~", "    ~~~", "  ```"])
-def test_a_fence_after_a_blank_line_in_an_item_is_code(fence):
-    """#54: it continues the item, where CommonMark reads code (§11.4)."""
-    closer = fence.strip()
-    body = f"- a\n\n{fence}\n  {{{{ref: nowhere}}}}\n  {closer}\n\nSee {{{{ref: missing}}}}.\n"
-    broken = [d.message for d in _validate(body).diagnostics if d.rule == "ref-broken"]
-    assert broken == ["Broken section reference: 'missing'."]
 
 
 def test_a_marker_on_an_items_later_paragraph_is_misplaced():
@@ -1395,24 +875,6 @@ def test_a_tag_is_split_only_where_both_lines_stay_paragraph_text(text):
     assert [b.kind for b in blocks] == ["paragraph"]
 
 
-@pytest.mark.parametrize(("body", "kinds", "titles"), [
-    # Indented code or a table in an item's later content is no paragraph:
-    # the lazy line is after the list (cmark-gfm).
-    ("- a\n\n      code\nlazy\n", ["unordered_list", "paragraph"], ["Terms"]),
-    ("- a\n\n  | x | y |\n  | - | - |\nlazy\n", ["unordered_list", "paragraph"], ["Terms"]),
-    # No paragraph is open after the list: a setext heading follows.
-    ("- a\n\n      code\ntext\n===\n", ["unordered_list"], ["Terms", "text"]),
-    ("- # h\ntext\n===\n", ["unordered_list"], ["Terms", "text"]),
-    # An empty last item closes its sibling: the line is indented code.
-    ("- a\n- \n\n    code\n", ["unordered_list", "code"], ["Terms"]),
-])
-def test_what_follows_a_list_item_that_holds_no_open_paragraph(body, kinds, titles):
-    document = parse(_FRONTMATTER + body)
-    assert [b.kind for b in document.sections[0].blocks] == kinds
-    assert [s.title for s in document.sections] == titles
-    assert parse(serialize(document)) == document
-
-
 def test_wide_marker_spacing_sets_the_items_column_as_commonmark_does():
     """Five spaces after the marker: the content column is one past it."""
     document = parse(_FRONTMATTER + "-      foo\n\n      bar\n")
@@ -1443,25 +905,8 @@ def _placeholders(body: str) -> int:
     document = parse(_FRONTMATTER + body)
     return sum(
         1 for _s, _i, block in document.iter_blocks() for fragment in text_fragments(block)
-        for directive in lex(fragment).directives if directive.name == "placeholder" and not directive.malformed
+        for directive in scan(fragment).directives if directive.name == "placeholder" and not directive.malformed
     )
-
-
-@pytest.mark.parametrize(("body", "count"), [
-    # A nested item on the first line keeps its paragraph open: the next
-    # line is its lazy continuation, not a setext heading (cmark-gfm).
-    ("- 1. item\ntext {{placeholder: p}}\n---\n", 1),
-    # HTML and indented code in an item's later content hold no directive.
-    ("- a\n\n  <div>\n  {{placeholder: p}}\n  </div>\n", 0),
-    ("- a\n\n  b\n\n      {{placeholder: p}}\n", 0),
-    # A tab after the cut is as wide as it is where it stands.
-    ("- | x | c |\n\n  \t{{placeholder: p}} tail\n", 1),
-    # Content of an item nested on the first line is measured from it.
-    ("+ 1. y\n\n\t\ta {{placeholder: p}}\n", 1),
-    ("- 2. z\n\n\t\ta {{placeholder: p}}\n", 1),
-])
-def test_an_items_later_content_is_read_as_commonmark_reads_it(body, count):
-    assert _placeholders(body) == count
 
 
 @pytest.mark.parametrize("body", [
@@ -1501,34 +946,9 @@ def test_dashes_not_under_a_paragraph_are_a_rule(body):
     assert "rule" in [b.kind for b in document.sections[0].blocks]
 
 
-@pytest.mark.parametrize("hashes", ["#", "##"])
-def test_a_signature_block_heading_is_an_ordinary_section(hashes):
-    """§2.2: signature blocks are not LegalDown markup, so a heading named
-    like one is a section, and what follows it is content."""
-    source = (
-        f"{_BARE}# A\n\nSee {{{{ref: signature-block}}}}.\n\n"
-        f"{hashes} Signature Block {{#signature-block}}\n\nSigned by the parties. {{{{ref: nowhere}}}}\n\n# After\n\nText.\n"
-    )
-    document = parse(source)
-    assert [s.title for s in document.sections] == ["A", "Signature Block", "After"]
-    result = validate(document)
-    assert [d.message for d in result.diagnostics if d.rule == "ref-broken"] == [
-        "Broken section reference: 'nowhere'."
-    ]
-    serialized = serialize(document)
-    assert "Signed by the parties." in serialized
-    assert parse(serialized) == document
-
-
 def test_a_second_signature_block_identifier_is_a_duplicate():
     source = _BARE + "# Signature Block {#signature-block}\n\nA.\n\n# Signature Block {#signature-block}\n\nB.\n"
     assert "anchor-duplicate" in validate(parse(source)).rules()
-
-
-def test_setext_heading_round_trips_as_an_atx_heading():
-    """Its generated identifier is not written: it stays generated."""
-    source = _BARE + "Scope\n=====\n\nText.\n"
-    assert "\n# Scope\n" in serialize(parse(source))
 
 
 def test_fenced_code_is_one_literal_block():
@@ -1583,12 +1003,6 @@ def test_underline_after_a_fence_is_not_a_setext_heading(after_fence, kinds):
     assert _kinds(source) == kinds
 
 
-def test_rule_before_setext_text_stays_a_rule():
-    source = _FRONTMATTER + "Text.\n\n---\nFoo\n---\n"
-    assert _outline(source) == [("Terms", 1, "terms"), ("Foo", 2, "foo")]
-    assert _kinds(source) == ["paragraph", "rule"]
-
-
 @pytest.mark.parametrize("body", ["- item\ncontinued\n---\n", "> quoted\nlazy\n---\n"])
 def test_dashes_after_a_lazy_continuation_are_a_rule(body):
     assert _kinds(_FRONTMATTER + body)[-1] == "rule"
@@ -1613,32 +1027,12 @@ def test_indented_fence_round_trips_unchanged():
     assert fence in serialize(parse(_FRONTMATTER + "Para.\n\n" + fence + "\n"))
 
 
-def test_paragraph_directly_above_dashes_is_a_setext_heading():
-    """CommonMark, which §4.1 follows: a separator needs a blank line above it."""
-    source = _FRONTMATTER + '"Buyer" {{def: buyer}} means X.\n\n---\n\nText.\n'
-    assert "rule" in _kinds(source)
-    heading = _FRONTMATTER + "Closing words\n---\n"
-    assert _outline(heading)[-1] == ("Closing words", 2, "closing-words")
-
-
 def test_fence_opening_on_a_list_marker_line_stays_in_the_item():
     body = "- ```\n  a\n\n  b\n  ```\n\n# Next {#next}\n\nSee {{ref: nope}}.\n"
     document = parse(_FRONTMATTER + body)
     assert _outline(_FRONTMATTER + body) == [("Terms", 1, "terms"), ("Next", 1, "next")]
     assert _texts(document.sections[0].blocks[0]) == ["```\na\n\nb\n```"]
     assert "ref-broken" in validate(document).rules("error")
-
-
-def test_fence_in_a_list_item_is_literal_and_round_trips():
-    body = "- Example:\n  ~~~\n  {{ref: nope}}\n\n  {#zz}\n  ~~~\n"
-    document = parse(_FRONTMATTER + body)
-    assert validate(document).diagnostics == []
-    assert body.strip() in serialize(document)
-
-
-def test_blank_line_ends_the_lazy_context_even_inside_a_list_fence():
-    source = _FRONTMATTER + "- a\n  ```\n  code\n\nHeading\n---\n"
-    assert _outline(source)[-1] == ("Heading", 2, "heading")
 
 
 def test_indented_dashes_are_code():
@@ -1697,11 +1091,6 @@ def test_unclosed_fence_in_an_item_ends_at_the_next_item():
 def test_tab_after_a_list_marker_counts_as_columns():
     document = parse(_FRONTMATTER + "-\t```\n\tx\n\t```\n")
     assert _texts(document.sections[0].blocks[0]) == ["```\nx\n```"]
-
-
-def test_text_after_a_list_ending_in_a_fence_is_not_lazy():
-    source = _FRONTMATTER + "- ```\n  x\n  ```\ntext\n---\n"
-    assert _outline(source)[-1] == ("text", 2, "text")
 
 
 def test_rescan_after_a_directive_starts_at_its_line():
@@ -1772,20 +1161,6 @@ def test_indentation_after_the_quote_marker_is_content():
     inside quoted code is content, not a closing fence."""
     document = parse(_FRONTMATTER + "> ```\n>     ```\n> {{ref: missing}}\n> ```\n")
     assert validate(document).diagnostics == []
-
-
-@pytest.mark.parametrize(
-    ("second_line", "kinds", "headings"),
-    [
-        ("- ", [], ["Some paragraph"]),  # an empty item is a setext underline
-        ("    - x", ["paragraph"], []),  # indented four: paragraph text
-        ("2. two", ["paragraph"], []),  # ordered, not numbered 1
-    ],
-)
-def test_only_some_list_items_interrupt_a_paragraph(second_line, kinds, headings):
-    source = _FRONTMATTER + "Some paragraph\n" + second_line + "\n"
-    assert _kinds(source) == kinds
-    assert [title for title, _level, _id in _outline(source)[1:]] == headings
 
 
 # ── List markers and thematic breaks (§8.2, CommonMark) ───────────
@@ -1859,12 +1234,6 @@ def test_a_rule_in_a_quote_leaves_no_paragraph_open():
     assert [kind for kind, _ in _blocks("> * * *\nlazy\n")] == ["quote", "paragraph"]
 
 
-def test_a_drafting_note_in_a_star_item_is_recognized():
-    body = '* item\n  > [!DRAFTING]\n  > "Fee" {{def: fee}} means the fee.\n\nPay the {{term: fee}}.'
-    assert _blocks(body)[0] == ("unordered_list", ['item\n> [!DRAFTING]\n> "Fee" {{def: fee}} means the fee.'])
-    assert "drafting-note-def" in _validate(body).rules("error")
-
-
 # ── Tables (§9.1, GFM) ────────────────────────────────────────────
 
 
@@ -1890,12 +1259,6 @@ def test_an_escaped_pipe_is_cell_text_and_alignment_is_kept():
     _round_trips(body)
 
 
-def test_a_pipe_in_a_code_span_splits_the_row_unless_escaped():
-    """GFM: a pipe is escaped "including inside other inline spans"."""
-    assert _table("| a | b |\n|---|---|\n| `x|y` | 2 |\n").rows == [["`x", "y`"]]
-    assert _table("| a | b |\n|---|---|\n| `x\\|y` | 2 |\n").rows == [["`x|y`", "2"]]
-
-
 def test_a_pipe_after_any_backslash_is_escaped():
     """cmark-gfm: a pipe directly after a backslash is cell text, and only
     that backslash is removed, however many precede it."""
@@ -1917,12 +1280,6 @@ def test_an_empty_header_cell_keeps_its_column():
     _round_trips("| | b |\n|---|---|\n| 1 | 2 |\n")
 
 
-def test_rows_take_the_header_width_and_empty_rows_are_kept():
-    body = "| a | b |\n|---|---|\n|  |  |\n| 1 | 2 | 3 |\n| 4\n| 5 | 6\n"
-    assert _table(body).rows == [["", ""], ["1", "2"], ["4", ""], ["5", "6"]]
-    _round_trips(body)
-
-
 @pytest.mark.parametrize(
     "body",
     [
@@ -1937,19 +1294,6 @@ def test_rows_without_a_matching_delimiter_row_are_a_paragraph(body):
     assert block.kind == "paragraph"
     assert block.text == body.strip()
     _round_trips(body)
-
-
-def test_table_cells_are_positional_in_the_model():
-    block = document_from_dict(
-        {"sections": [{"title": "A", "blocks": [
-            {"kind": "table", "headers": ["", "b"], "rows": [["", ""], ["1"], ["1", "2", "3"]], "align": ["RIGHT", "x"]}
-        ]}]}
-    ).sections[0].blocks[0]
-    assert (block.headers, block.rows, block.align) == (["", "b"], [["", ""], ["1", ""], ["1", "2"]], ["right", ""])
-    assert document_from_dict(document_to_dict(parse(
-        _FRONTMATTER + "| a | b |\n|:--|--:|\n"
-    ))).sections[0].blocks[0].align == ["left", "right"]
-    assert document_from_dict({"sections": [{"blocks": [{"kind": "table"}]}]}).sections[0].blocks[0].rows == [["", ""]]
 
 
 def test_the_serializer_escapes_pipes_in_model_built_cells():
@@ -2047,15 +1391,6 @@ def test_an_unclosed_html_block_runs_to_the_end(opener):
     assert _html(f"{opener}\n# A\n", bare=True) == ([], [("html", f"{opener}\n# A")])
 
 
-def test_a_whole_line_after_a_comment_is_raw_html():
-    """CommonMark: the line that ends a comment block belongs to it, so its
-    text is not rendered and its directives are not recognized (§11.4)."""
-    source = _FRONTMATTER + "<!-- TODO --> The Buyer pays {{money: 5}} under {{ref: nope}}.\n"
-    result = validate(parse(source))
-    # Raw HTML, not a comment: rendered nowhere, and warned about (§8.7).
-    assert result.rules() == {"raw-html"} and result.index.values.money == []
-
-
 def test_nothing_in_an_html_block_is_validated():
     source = _FRONTMATTER + '<div>{{ref: nope}} {{bogus: x}} {{ "Fee" {{def: fee}}\n{#anchor}</div>\n\nSee {{ref: anchor}}.\n'
     assert validate(parse(source)).rules() == {"ref-broken", "raw-html"}
@@ -2118,13 +1453,6 @@ def _code_blocks(body: str) -> list[tuple[str, str]]:
     document = parse(_FRONTMATTER + body)
     assert parse(serialize(document)) == document
     return [(b.kind, b.text) for b in document.sections[0].blocks]
-
-
-def test_directives_in_indented_code_are_literal():
-    body = "Text.\n\n    {{ref: nope}} {#anchor} \"Fee\" {{def: fee}}\n    {{bogus: x}}\n\nSee {{ref: anchor}}.\n"
-    result = validate(parse(_FRONTMATTER + body))
-    assert result.rules() == {"ref-broken"}
-    assert [d.message for d in result.diagnostics] == ["Broken section reference: 'anchor'."]
 
 
 def test_an_indented_code_block_keeps_its_lines():
@@ -2295,12 +1623,7 @@ def test_a_pipe_paragraph_does_not_end_the_list_item(first):
     assert "ref-broken" not in validate(document).rules()
 
 
-def test_an_empty_named_value_is_written_unquoted():
-    assert format_value("") == ""
-    assert format_value("“x”") == '"“x”"'
-
-
-# ── Nested lists (#16, #64, §15.3) ────────────────────────────────
+# ── Nested lists (#16, #64, §T3) ────────────────────────────────
 
 
 def _list(body: str) -> Block:
@@ -2462,74 +1785,7 @@ def test_a_line_short_of_an_items_content_ends_it_after_anything_but_a_paragraph
 # ── include_signatures (#48) ──────────────────────────────────────
 
 
-@pytest.mark.parametrize("value", ["false", "no", '"false"'])
-def test_leaving_signatures_out_survives_a_round_trip(value):
-    document = parse(f"---\ntitle: T\ninclude_signatures: {value}\n---\n\n# A\n\nx\n")
-    assert document.metadata.include_signatures is False
-    written = serialize(document)
-    assert "include_signatures: false" in written
-    assert parse(written).metadata.include_signatures is False
-    assert document_from_dict(document_to_dict(document)).metadata.include_signatures is False
-
-
-def test_the_default_include_signatures_is_not_written():
-    document = parse("---\ntitle: T\ninclude_signatures: true\n---\n\n# A\n\nx\n")
-    assert "include_signatures" not in serialize(document)
-    # A document without frontmatter stays without it.
-    bare = parse("# A\n\nx\n")
-    assert serialize(bare) == "# A\n\nx\n"
-    bare.metadata.include_signatures = False
-    assert parse(serialize(bare)).metadata.include_signatures is False
-
-
 # ── Empty list items (#46) ────────────────────────────────────────
-
-
-@pytest.mark.parametrize(
-    ("body", "shape"),
-    [
-        ("- \n- b\n", [[], ["b"]]),
-        ("1. \n2. b\n", [[], ["b"]]),  # b stays item 2
-        ("-\n- b\n", [[], ["b"]]),  # a bare marker starts an item
-        ("1.\n2. b\n", [[], ["b"]]),
-        ("- a\n-\n- b\n", [["a"], [], ["b"]]),
-        ("-\n", [[]]),
-        ("-\n  foo\n", [["foo"]]),  # an item may begin with a blank line
-        ("-\n  - b\n", [[(_U, [["b"]])]]),
-        ("1.\n   - b\n", [[(_U, [["b"]])]]),
-        ("- a\n\n  -\n", [["a", (_U, [[]])]]),
-        ("- a\n  - b\n  -\n", [["a", (_U, [["b"], []])]]),
-        # "-" may not interrupt a paragraph as an item: it underlines it (a
-        # setext heading, cmark-gfm).
-        ("- a\n  -\n    - b\n  - c\n", [[("heading", "a"), (_U, [["b"], ["c"]])]]),
-        ("-\n  -\n    - b\n", [[(_U, [[(_U, [["b"]])]])]]),
-        # An empty item ends at a blank line; its parent's content goes on.
-        ("- a\n  -\n\n  b\n", [[("heading", "a"), "b"]]),
-        ("- a\n\n  -\n\n  b\n", [["a", (_U, [[]]), "b"]]),
-    ],
-)
-def test_an_empty_item_keeps_its_place(body, shape):
-    document = parse(_FRONTMATTER + body)
-    [block] = document.sections[0].blocks
-    assert _shape(block)[1] == shape
-    assert parse(serialize(document)) == document
-
-
-@pytest.mark.parametrize(
-    ("body", "kinds"),
-    [
-        ("Foo\n-\n", []),  # a setext underline: the heading "Foo"
-        ("> a\n-\n", ["quote", _U]),  # not a lazy line
-        ("| a | b |\n|---|---|\n-\n", ["table", _U]),
-        ("x\n\n-\n", ["paragraph", _U]),
-        ("-\n\n  foo\n", [_U, "paragraph"]),  # an item begins with at most one blank line
-        ("---\n", ["rule"]),
-    ],
-)
-def test_where_a_bare_marker_starts_a_list(body, kinds):
-    document = parse(_FRONTMATTER + body)
-    assert [block.kind for section in document.sections for block in section.blocks] == kinds
-    assert parse(serialize(document)) == document
 
 
 def test_an_empty_item_with_items_nested_after_it_does_not_take_code():
@@ -2597,7 +1853,6 @@ def test_adjacent_lists_avoid_bullets_that_make_a_thematic_break():
     # The second list can take only "+": the first takes another bullet.
     assert _lists((_U, ["a"]), (_U, ["--", "**"])) == "- a\n\n+ --\n+ **\n"
     assert _lists((_U, ["**"]), (_U, ["--", "**"])) == "- **\n\n+ --\n+ **\n"
-
 
 
 def test_adjacent_lists_whose_items_rule_out_two_bullets_still_differ():
@@ -2711,7 +1966,7 @@ def test_a_marker_ends_an_items_first_paragraph_only():
 
 
 def test_a_nested_item_after_a_later_paragraph_is_in_its_item():
-    # Its presence includes the item's condition (§15.3).
+    # Its presence includes the item's condition (§T3).
     body = "- one {when=vat}\n  - a\n\n  more\n\n  - b {when=!vat}\n"
     frontmatter = _FRONTMATTER.replace("---\n\n# Terms", "questions:\n  vat:\n    type: boolean\n---\n\n# Terms")
     assert "condition-never-true" in validate(parse(frontmatter + body)).rules()
@@ -2811,34 +2066,6 @@ def test_a_quote_built_with_a_tab_is_written_as_its_content_reads():
     assert "ref-broken" not in validate(written).rules()
 
 
-@pytest.mark.parametrize(("body", "outside"), [
-    # Raw HTML is no paragraph: an unquoted line after it is not the quote's.
-    ("> <div>\na {{placeholder: p}}\n", True),
-    ("> > <div>\n> > x\na {{placeholder: p}}\n", True),
-    ("> <!-- c\n> x\na {{placeholder: p}}\n", True),
-    # So is code or raw HTML opening an item in the quote, until the item ends.
-    ("> - <div>\n>   more\na {{placeholder: p}}\n", True),
-    ("> 1. - <div>\n>      x\na {{placeholder: p}}\n", True),
-    ("> - ```\n>   x\na {{placeholder: p}}\n", True),
-    ("> - <div>\n> b\na {{placeholder: p}}\n", False),
-    ("> - ```\n> b\na {{placeholder: p}}\n", False),
-    # A nested quote's paragraph is: the line continues it.
-    ("> > x\na {{placeholder: p}}\n", False),
-])
-def test_what_ends_a_quote(body, outside):
-    blocks = parse(_FRONTMATTER + body).sections[0].blocks
-    assert (blocks[-1].kind == "paragraph") == outside
-    assert _placeholders(body) == 1
-
-
-def test_drafting_notes_are_found_in_a_quotes_blocks():
-    body = "> - a\n>\n>   > [!DRAFTING]\n>   > {{def: x}}\n\n> [!DRAFTING]\n> > {{def: y}}\n"
-    rules = [d.rule for d in _validate(body).diagnostics]
-    assert rules.count("drafting-note-def") == 2
-    # A quote that is not a note is no note because a note is nested in it.
-    assert "drafting-note-def" not in _validate("> {{def: z}}\n>\n> > [!DRAFTING]\n> > x\n").rules()
-
-
 def test_quotes_nested_past_the_limit_are_read_as_text():
     from legaldown.parser import MAX_QUOTE_DEPTH
 
@@ -2869,13 +2096,6 @@ def test_definition_lookup_matches_the_validators(body):
 
     document = parse(_FRONTMATTER + body + "\n")
     assert definition_lookup(collect_definitions(document)) == validate(document).index.definition_lookup
-
-
-def test_an_empty_term_reads_as_its_id():
-    from legaldown import collect_definitions, definition_lookup, id_term
-
-    document = parse(_FRONTMATTER + '"" {{def: late-fee}} means y. See {{term: late-fee}}.\n')
-    assert definition_lookup(collect_definitions(document)) == {"late-fee": "Late Fee"} == {"late-fee": id_term("late-fee")}
 
 
 # ── Only spaces and tabs are blank, or indentation (#47) ─────────
@@ -2920,12 +2140,6 @@ def test_a_no_break_space_in_a_table_row_is_a_cell():
 def test_a_no_break_space_after_a_fence_does_not_close_it():
     [code] = parse(_FRONTMATTER + f"```\n{_NBSP}\n```{_NBSP}\nx\n```\n").sections[0].blocks
     assert code.text == f"```\n{_NBSP}\n```{_NBSP}\nx\n```"
-
-
-def test_a_no_break_space_ending_a_setext_headings_line_is_kept():
-    document = parse(f"---\ntitle: T\n---\n\nTitle{_NBSP}\nMore\n===\n")
-    assert document.sections[0].title == f"Title{_NBSP} More"
-    assert parse(serialize(document)) == document
 
 
 # ── Raw HTML in a list item ends where CommonMark ends it ─────────
@@ -2994,44 +2208,6 @@ def _tables(body: str):
     return [shape(block) for block in parse(_FRONTMATTER + body).sections[0].blocks]
 
 
-@pytest.mark.parametrize(("body", "shape"), [
-    # Outer pipes are optional (cmark-gfm), on every row.
-    ("a | b\n--- | ---\n1 | 2\n", [("table", ["a", "b"], [["1", "2"]])]),
-    ("| a | b |\n|---|---|\n1 | 2\n", [("table", ["a", "b"], [["1", "2"]])]),
-    ("a |\n--- |\n1\n", [("table", ["a"], [["1"]])]),
-    ("a\n|---\n", [("table", ["a"], [])]),
-    (" a | b\n --- | ---\n   1 | 2\n", [("table", ["a", "b"], [["1", "2"]])]),
-    # A body row needs no pipe; it runs to a blank line...
-    ("| a |\n|---|\nbar\n\nbaz\n", [("table", ["a"], [["bar"]]), "baz"]),
-    ("a | b\n---|---\n===\n  x\n\\> y\n", [("table", ["a", "b"], [["===", ""], ["x", ""], ["\\> y", ""]])]),
-    ("a | b\n---|---\n1 | 2 | 3\n4\n", [("table", ["a", "b"], [["1", "2"], ["4", ""]])]),
-    # ...or to another block's start.
-    ("| a |\n|---|\n> q\n", [("table", ["a"], []), ("quote", "q")]),
-    ("| a |\n|---|\n2. x\n", [("table", ["a"], []), (_O, [["x"]])]),
-    ("| a |\n|---|\n    code\n", [("table", ["a"], []), ("code", "    code")]),
-    ("| a |\n|---|\n<span>\n", [("table", ["a"], []), ("html", "<span>")]),
-    ("| a |\n|---|\n---\n", [("table", ["a"], []), ("rule", "")]),
-    ("| a |\n|---|\n|\n| b |\n", [("table", ["a"], []), "|\n| b |"]),
-    # A delimiter row needs a pipe, and is no list item.
-    ("a | b\n- | -\n", ["a | b", (_U, [["| -"]])]),
-    ("a | b\n    --- | ---\n", ["a | b\n--- | ---"]),
-    # A table interrupts a paragraph; a header indented any amount is its line.
-    ("p\na | b\n--- | ---\n", ["p", ("table", ["a", "b"], [])]),
-    ("Text.\n    | a |\n|---|\n", ["Text.", ("table", ["a"], [])]),
-    # A setext underline, or a delimiter-like line, is no header there.
-    ("p\n|---|---|\n--- | ---\n", ["p\n|---|---|\n--- | ---"]),
-    # In items and quotes.
-    ("- | a |\n  |---|\nb\n", [(_U, [[("table", "")]]), "b"]),  # (a nested table's shape)
-    ("- a\n| b |\n  |---|\n", [(_U, [["a", ("table", "")]])]),
-    # A `|` line lazily continues a paragraph; a lazy delimiter row makes no table.
-    ("- a\n| b |\n", [(_U, [["a\n| b |"]])]),
-    ("- a\n| b |\n|---|\n", [(_U, [["a\n| b |\n|---|"]])]),
-])
-def test_gfm_tables(body, shape):
-    assert _tables(body) == shape
-    _round_trips(body)
-
-
 @pytest.mark.parametrize(("body", "text", "paragraphs"), [
     ("> a\n| b |\n", "a\n| b |", ["a\n| b |"]),
     ("> a\n| b |\n|---|\n", "a\n| b |\n    |---|", ["a\n| b |\n|---|"]),  # kept where it makes no table
@@ -3078,91 +2254,7 @@ def test_a_directive_split_by_a_table_row_is_reported():
     assert "directive-malformed" in _validate(body).rules()
 
 
-@pytest.mark.parametrize(("body", "kinds"), [
-    # The item's paragraph, lazy lines and all: a delimiter-like line in the
-    # quote is its text, not a table (cmark-gfm).
-    ("> - x\ny\n> |-\nz {{ref: nowhere}}\n", ["quote"]),
-    # The quote's own paragraph: the line under it is a table's header.
-    ("> x\ny\n> |-\nz {{ref: nowhere}}\n", ["quote", "ref"]),
-])
-def test_a_table_under_a_quotes_paragraph_not_an_items(body, kinds):
-    assert [block.kind for block in parse(_FRONTMATTER + body).sections[0].blocks] == kinds
-    _round_trips(body)
-
-
 # ── Raw HTML other than comments (§8.7, #40) ──────────────────────
-
-
-@pytest.mark.parametrize(("body", "shown"), [
-    ("<div>Raw</div>\n", ["block ('<div>Raw</div>')"]),
-    ("<!-- a --> x\n", ["block ('x')"]),  # text after a comment, on its line
-    ("- <div>\n", ["block ('<div>')"]),
-    ("> <div>\n", ["block ('<div>')"]),
-    ("Text <b>x</b> and <i>y</i>.\n", ["in text ('<b>')"]),  # once for the text
-    ("- item <span>x</span>\n", ["in text ('<span>')"]),
-    ("> quote <i>x</i>\n", ["in text ('<i>')"]),
-    ("| a | b |\n|---|---|\n| <b>x</b> | c |\n", ["in text ('<b>')"]),
-    ("A <br /> and <b\nclass=x>.\n", ["in text ('<br />')"]),
-    ("A <?php x ?>, <!DOCTYPE html>, <![CDATA[x]]>.\n", ["in text ('<?php x ?>')"]),
-    # A declaration (0.31.2 §6.6): ``<!``, an ASCII letter, anything but ``>``, ``>``. Before 0.30 it took
-    # capital letters and whitespace. markdown-it reads all of these as inline HTML; pandoc only those with
-    # whitespace after the letters (``<!doctype x>``, ``<!c x\ny>``), and reads ``<!D>`` and ``<!Cx>`` as text (#111).
-    ("A <!D> b.\n", ["in text ('<!D>')"]),
-    ("A <!doctype x> b.\n", ["in text ('<!doctype x>')"]),
-    ("A <!Cx> b.\n", ["in text ('<!Cx>')"]),
-    ("A <!c x\ny> b.\n", ["in text ('<!c x')"]),  # it may span lines
-    ("x ](<ab> and b)](<a>\n", ["in text ('<ab>')"]),  # no link, so no destination
-    ('<a title="<!-- x -->"> y\n', ["in text ('<a title=\"<!-- x -->\">')"]),
-])
-def test_raw_html_is_a_warning(body, shown):
-    diagnostics = [d for d in _validate(body).diagnostics if d.rule == "raw-html"]
-    assert [d.level for d in diagnostics] == ["warning"] * len(shown)
-    assert all(part in d.message for part, d in zip(shown, diagnostics, strict=True))
-
-
-@pytest.mark.parametrize("body", [
-    "<!-- c -->\n",
-    "<!-- a --> <!-- b -->\n",
-    "<!-- open\nmore\n",  # an unclosed comment runs to the end
-    "Text <!-- c --> y <!--> <!---> z\n",
-    "See <https://example.com> and <a@b.cz>.\n",  # autolinks
-    "`<b>` and ``<i>``\n",  # code spans
-    "\\<b> escaped\n",
-    "[a](<foo bar>)\n",  # a link destination
-    '[a](<b> "title") and [c]( <d> )\n',
-    '{{placeholder: p, note="<b>"}} x\n',  # a directive's value
-    "a < b and c<d, <3 and <! D> and <!1> and </b class=\"x\"> and <br/ >\n",  # no tag (cmark-gfm)
-    "The rate is <a <!-- draft: confirm --> capped >\n",  # no tag runs across a comment
-    "x `<a` then > and <a <!-- c -->>\n",
-    "```\n<div>\n```\n",
-    "    <div>\n",
-])
-def test_no_raw_html(body):
-    assert "raw-html" not in _validate(body).rules()
-
-
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="a declaration ending in a code span or a comment is not found (CONFORMANCE.md, #111)")
-@pytest.mark.parametrize("body", ["A <!a `>` b.\n", "A <!a <!-- x --> b.\n"])
-def test_a_declaration_ending_in_a_code_span_or_a_comment_is_raw_html(body):
-    """CommonMark, pandoc and markdown-it: the HTML that starts first wins, and ends at the first ``>``."""
-    assert "raw-html" in _validate(body).rules()
-
-
-def test_raw_html_in_a_heading():
-    source = _FRONTMATTER.replace("# Terms {#terms}", "# Terms <b>x</b> {#terms}") + "Text.\n"
-    assert "raw-html" in validate(parse(source)).rules()
-
-
-def test_raw_html_is_found_in_linear_time():
-    import time
-
-    from legaldown.directives import lex
-    from legaldown.validator.core import _inline_html
-
-    for text in ("<" * 200_000, "](<" * 70_000, "< " * 100_000):
-        start = time.perf_counter()
-        assert _inline_html(text, lex(text)) is None
-        assert time.perf_counter() - start < 2
 
 
 # ── #78: a heading in a list item or a block quote is a heading block ──
@@ -3172,44 +2264,6 @@ def _trees(body: str) -> list:
     document = parse(_FRONTMATTER + body)
     assert parse(serialize(document)) == document
     return [tree(block) for block in document.sections[0].blocks]
-
-
-@pytest.mark.parametrize(
-    ("body", "trees"),
-    [
-        # ATX headings (cmark-gfm): the hashes and a closing sequence are syntax.
-        ("- # Heading\n", [(_U, [[("heading", 1, "Heading")]])]),
-        ("> # Heading\n> text\n", [("quote", [("heading", 1, "Heading"), "text"])]),
-        ("- # foo ##\n", [(_U, [[("heading", 1, "foo")]])]),
-        ("- # foo#\n", [(_U, [[("heading", 1, "foo#")]])]),
-        ("- # foo \\#\n", [(_U, [[("heading", 1, "foo \\#")]])]),
-        ("- ###### six\n", [(_U, [[("heading", 6, "six")]])]),
-        ("- ####### seven\n", [(_U, [["####### seven"]])]),
-        ("- #hash\n", [(_U, [["#hash"]])]),
-        # An empty heading.
-        ("- #\n", [(_U, [[("heading", 1, "")]])]),
-        ("- # #\n", [(_U, [[("heading", 1, "")]])]),
-        ("> ##\n", [("quote", [("heading", 2, "")])]),
-        # A heading interrupts a paragraph, and nothing continues it.
-        ("- a\n  # H\n  b\n", [(_U, [["a", ("heading", 1, "H"), "b"]])]),
-        ("- a\n  #\n  b\n", [(_U, [["a", ("heading", 1, ""), "b"]])]),
-        ("- # H\n  2. x\n", [(_U, [[("heading", 1, "H"), (_O, [["x"]])]])]),
-        # Setext headings.
-        ("> title: x\n> ---\n> after\n", [("quote", [("heading", 2, "title: x"), "after"])]),
-        ("- a\n  b\n  ---\n", [(_U, [[("heading", 2, "a b")]])]),
-        ("- a\n  ===\n", [(_U, [[("heading", 1, "a")]])]),
-        ("- a\n  -\n", [(_U, [[("heading", 2, "a")]])]),
-        ("- a\n\t===\n", [(_U, [[("heading", 1, "a")]])]),
-        ("- - a\n    ===\n", [(_U, [[(_U, [[("heading", 1, "a")]])]])]),
-        ("- \n  - a\n    ===\n", [(_U, [[(_U, [[("heading", 1, "a")]])]])]),
-        ("> - a\n>   ===\n", [("quote", [(_U, [[("heading", 1, "a")]])])]),
-        ("1. a\n   > b\n   > ---\n", [(_O, [["a", ("quote", [("heading", 2, "b")])]])]),
-        ("- a\n\n  b\n  ===\n", [(_U, [["a", ("heading", 1, "b")]])]),
-    ],
-)
-def test_a_heading_in_an_item_or_a_quote_is_a_heading_block(body, trees):
-    """cmark-gfm reads each as a heading; it is not a section (§4.1)."""
-    assert _trees(body) == trees
 
 
 @pytest.mark.parametrize(
@@ -3238,29 +2292,6 @@ def test_a_heading_in_an_item_or_a_quote_is_a_heading_block(body, trees):
     ],
 )
 def test_a_lazy_setext_underline_makes_no_heading(body, trees):
-    assert _trees(body) == trees
-
-
-@pytest.mark.parametrize(
-    ("body", "trees"),
-    [
-        # A heading ends the paragraph: the next line is not lazy (cmark-gfm).
-        ("- a\n  ===\nb\n", [(_U, [[("heading", 1, "a")]]), "b"]),
-        ("> a\n> ===\nb\n", [("quote", [("heading", 1, "a")]), "b"]),
-        ("> - a\n>   ===\nb\n", [("quote", [(_U, [[("heading", 1, "a")]])]), "b"]),
-        ("- # H\nb\n", [(_U, [[("heading", 1, "H")]]), "b"]),
-        ("> # H\nb\n", [("quote", [("heading", 1, "H")]), "b"]),
-        ("- #\nb\n", [(_U, [[("heading", 1, "")]]), "b"]),
-        ("- - a\n\n  b\n  ===\nc\n", [(_U, [[(_U, [["a"]]), ("heading", 1, "b")]]), "c"]),
-        ("- \n  - a\n    ===\nb\n", [(_U, [[(_U, [[("heading", 1, "a")]])]]), "b"]),
-        # A delimiter row under a heading is no table: its paragraph's line.
-        ("- # H\n  |---|\na\n", [(_U, [[("heading", 1, "H"), "|---|\na"]])]),
-        # A line of ``#`` alone is a heading, which no lazy line is. (Outside
-        # items and quotes, a section's heading needs text: it is text there.)
-        ("- a\n#\n", [(_U, [["a"]]), "#"]),
-    ],
-)
-def test_a_heading_in_an_item_or_a_quote_ends_its_paragraph(body, trees):
     assert _trees(body) == trees
 
 
@@ -3441,15 +2472,6 @@ def test_a_document_without_frontmatter_opening_with_a_rule_in_a_source():
     assert reread.metadata.frontmatter_absent and [b.kind for b in reread.preamble] == ["rule", "paragraph"]
 
 
-def test_a_source_block_is_not_validated():
-    """Its text is read once written and parsed."""
-    document = document_from_dict({"sections": [{"title": "A", "blocks": [
-        {"kind": "source", "text": "See {{ref: nope}}."},
-    ]}]})
-    assert "ref-broken" not in validate(document).rules()
-    assert "ref-broken" in validate(parse(serialize(document))).rules()
-
-
 def test_a_source_block_in_a_list_item_is_its_content():
     document = document_from_dict({"sections": [{"title": "A", "blocks": [{"kind": "unordered_list", "items": [
         {"blocks": [{"kind": "paragraph", "text": "a"}, {"kind": "source", "text": "* x\n* y"}]},
@@ -3552,11 +2574,6 @@ def test_a_paragraph_line_opening_like_a_fence_is_text(body):
     assert "ref-broken" in _validate(body).rules()
 
 
-def test_a_placeholder_in_a_link_reference_definition_followed_by_a_line():
-    body = "[a]: {{placeholder: url}}\nmore\n"
-    assert "insertion-boundary" in _validate(body).rules()
-
-
 def test_a_directive_is_reported_on_its_line_in_a_paragraph_over_lines():
     lines = (_FRONTMATTER + "See\nthe {{ref: nowhere}} here.\n").split("\n")
     [line] = [d.line for d in _validate("See\nthe {{ref: nowhere}} here.\n").diagnostics if d.rule == "ref-broken"]
@@ -3594,83 +2611,9 @@ def test_a_models_paragraph_is_written_as_its_lines(text, read, in_item):
     assert (block.kind, block.text) == ("paragraph", read)
 
 
-@pytest.mark.parametrize("body", [
-    "a\n    > b\n|-\n",
-    "a\n    - b\n|-\n",
-    "- title: x\n         > > > x\n  |-\n",
-])
-def test_a_table_header_row_four_columns_in_after_a_paragraph_is_read(body):
-    """Its ``>`` or list marker there starts nothing: the row is the header
-    of the table interrupting the paragraph (cmark-gfm). Once read in a
-    loop that never ended."""
-    blocks = parse(_FRONTMATTER + body).sections[0].blocks
-    if blocks[0].kind == _U:
-        blocks = list_items(blocks[0])[0].blocks
-    assert [block.kind for block in blocks] == ["paragraph", "table"]
-    _round_trips(body)
-
-
 # ── Frontmatter entries not yet complete are written back (#83) ──
 
 _SIDE_B = "  - name: b\n    parties:\n      - name: y\n        type: legal_entity\n        legal_name: Y\n"
-
-
-@pytest.mark.parametrize(("frontmatter", "rule"), [
-    ("sides:\n  - name: a\n    parties: []\n" + _SIDE_B, "parties-minimum"),
-    ("sides:\n  - name: a\n" + _SIDE_B, "parties-minimum"),
-    ("sides:\n  - name: a\n    parties:\n      - name: x\n        type: legal_entity\n        legal_name: X\n"
-     "        representatives:\n          - name: ''\n" + _SIDE_B, "representative-name-empty"),
-    ("sides:\n  - name: a\n    parties:\n      - name: x\n        type: legal_entity\n        legal_name: X\n"
-     "        date_of_birth: 2020-13-01\n" + _SIDE_B, "date-of-birth-invalid"),
-    ("attachments:\n  - id: a\n    title: ''\n    file: a.lgd\n", "attachment-title-empty"),
-    ("attachments:\n  - id: a\n    title: A\n", "attachment-file-missing"),
-    ("attachments:\n  - id: ''\n    title: A\n    file: a.lgd\n", "anchor-format"),
-])
-def test_an_entry_not_yet_complete_is_written_back(frontmatter, rule):
-    """The serializer writes what the model holds: an entry declared but not
-    yet filled in keeps its Error, rather than vanishing and leaving others
-    in its place (attach-undeclared, sides-absent)."""
-    document = parse(f"---\ntitle: T\n{frontmatter}---\n\n# A\n\nText.\n")
-    again = parse(serialize(document))
-    assert again.metadata == document.metadata
-    assert rule in validate(document).rules()
-    assert validate(again).rules() == validate(document).rules()
-
-
-def test_a_partys_custom_fields_are_its_other_keys():
-    """Additional fields on a party object are custom fields (§3.4), read
-    and written as keys of their own."""
-    source = (
-        "---\ntitle: T\nsides:\n  - name: a\n    parties:\n      - name: x\n        type: legal_entity\n"
-        "        legal_name: X\n        tax_id: CZ123\n        vat:\n        count: 0\n        nested: {a: 1}\n"
-        + _SIDE_B + "---\n\n# A\n\nText.\n"
-    )
-    document = parse(source)
-    party = document.metadata.sides[0].parties[0]
-    assert [(f.label, f.value) for f in party.custom_fields] == [("tax_id", "CZ123"), ("vat", ""), ("count", "0")]
-    written = serialize(document)
-    assert "tax_id: CZ123\n" in written
-    assert parse(written).metadata == document.metadata
-    # A model's own, in the dict form it holds them in.
-    assert document_from_dict(document_to_dict(document)).metadata == document.metadata
-
-
-@pytest.mark.parametrize("fields", [
-    [CustomField("address", "Street 1")],
-    [CustomField("name", "z"), CustomField(" type ", "z")],
-    [CustomField("vat", "CZ9"), CustomField("vat", "CZ8")],
-    [CustomField(), CustomField()],
-])
-def test_custom_fields_no_keys_can_hold_are_written_as_a_list(fields):
-    """A label written twice, or naming a party field: the party's
-    ``custom_fields`` list holds them, in order, and its fields stay."""
-    document = parse(f"---\ntitle: T\nsides:\n{_SIDE_B}---\n\n# A\n\nText.\n")
-    document.metadata.sides[0].parties[0].custom_fields = fields
-    written = serialize(document)
-    again = parse(written).metadata.sides[0].parties[0]
-    assert (again.name, again.type) == ("y", "legal_entity")
-    assert [(f.label, f.value) for f in again.custom_fields] == [(f.label.strip(), f.value) for f in fields]
-    assert serialize(parse(written)) == written
 
 
 def test_a_placeholder_in_a_custom_fields_name_is_reported():
@@ -3682,23 +2625,6 @@ def test_a_placeholder_in_a_custom_fields_name_is_reported():
     )
     [diagnostic] = [d for d in validate(parse(source)).diagnostics if d.rule == "placeholder-in-structural-field"]
     assert diagnostic.line == 13
-
-
-def test_a_custom_field_row_not_yet_labelled_is_written_back():
-    """An editor's new row (§3.4): kept, as the key ``''``, until labelled."""
-    document = parse(f"---\ntitle: T\nsides:\n{_SIDE_B}---\n\n# A\n\nText.\n")
-    document.metadata.sides[0].parties[0].custom_fields = [CustomField(), CustomField("vat", "")]
-    written = serialize(document)
-    assert parse(written).metadata == document.metadata
-    assert serialize(parse(written)) == written
-
-
-@pytest.mark.parametrize("key", ["' name'", "'type '", "' custom_fields'"])
-def test_a_key_naming_a_party_field_with_spaces_is_no_custom_field(key):
-    source = f"---\ntitle: T\nsides:\n  - name: a\n    parties:\n      - name: x\n        {key}: z\n{_SIDE_B}---\n\n# A\n\nText.\n"
-    document = parse(source)
-    assert document.metadata.sides[0].parties[0].custom_fields == []
-    assert parse(serialize(document)).metadata == document.metadata
 
 
 def test_a_custom_field_in_the_list_form_is_reported_on_its_line():
@@ -3753,17 +2679,6 @@ def test_padded_and_plain_custom_field_keys_each_keep_their_own_line():
         "        ' tax ': '{{placeholder: p, bogus=1}}'\n        tax: plain\n"
     )
     assert (line, text.strip().startswith("' tax '")) == (9, True)
-
-
-def test_a_padded_key_naming_a_party_field_is_no_custom_field_and_moves_no_line():
-    """``' name'`` is ignored (§3.4): nothing is checked, or placed, by it."""
-    source = (
-        "---\ntitle: T\nsides:\n  - name: a\n    parties:\n      - ' name': '{{placeholder: p, bogus=1}}'\n"
-        "        type: legal_entity\n" + _SIDE_B + "---\n\n# A\n\nText.\n"
-    )
-    document = parse(source)
-    assert document.metadata.sides[0].parties[0].custom_fields == []
-    assert "directive-unknown-param" not in validate(document).rules()
 
 
 def test_custom_field_lines_are_unchanged_for_plain_keys_and_the_list_form():

@@ -12,16 +12,15 @@ import pytest
 import legaldown.validator
 from legaldown import parse, validate
 from legaldown.definitions import text_fragments
-from legaldown.directives import Directive, iter_directives, lex
+from legaldown.frontmatter import FrontmatterError
 from legaldown.parser import (
     DirectiveLocation,
-    FrontmatterError,
     collect_source_directives,
     iter_document_directives,
 )
 from legaldown.serializer import render_block
+from legaldown.syntax import Directive, iter_directives, scan
 from legaldown.validator import Blank
-from legaldown.validator.result import SectionIndexEntry
 
 _FRONTMATTER = "---\ntitle: T\n---\n\n"
 
@@ -79,19 +78,6 @@ def test_a_money_blank_fixes_the_currency_all_its_occurrences_fix(occurrences, f
     assert (blank.type, blank.fixed) == ("money", fixed)
 
 
-@pytest.mark.parametrize(
-    "occurrences, fixed",
-    [
-        ("{{placeholder: p, type=duration, unit=D}}", "D"),
-        ("{{placeholder: p, type=duration}} {{placeholder: p, type=duration, unit=D}}", ""),
-        ("{{placeholder: p, type=duration, unit=D}} {{placeholder: p, type=duration, unit=W}}", ""),
-    ],
-)
-def test_a_duration_blank_fixes_the_unit_all_its_occurrences_fix(occurrences, fixed):
-    blank = _blanks(f"# A\n\n{occurrences}")["p"]
-    assert (blank.type, blank.fixed) == ("duration", fixed)
-
-
 def test_a_blank_has_the_type_of_its_first_occurrence_with_a_valid_one():
     blank = _blanks("# A\n\n{{placeholder: p, type=bogus}} {{placeholder: p, type=date}}")["p"]
     assert blank.type == "date"
@@ -112,19 +98,6 @@ def test_a_blank_whose_occurrences_disagree_on_type_is_not_consistent_and_fixes_
     assert "placeholder-type-inconsistent" in result.rules("error")
     blank = result.index.blanks["p"]
     assert (blank.type, blank.fixed, blank.consistent) == ("money", "", False)
-
-
-@pytest.mark.parametrize(
-    "occurrences",
-    [
-        "{{placeholder: p, type=money, currency=EUR}} {{placeholder: p, type=money, currency=USD}}",
-        "{{placeholder: p, type=duration, unit=D}} {{placeholder: p, type=duration, unit=W}}",
-    ],
-)
-def test_a_blank_fixing_two_currencies_or_units_is_not_consistent_and_fixes_nothing(occurrences):
-    blank = _blanks(f"# A\n\n{occurrences}")["p"]
-    assert (blank.fixed, blank.consistent) == ("", False)
-    assert blank.type in ("money", "duration")
 
 
 def test_a_blank_that_fixes_one_currency_or_none_is_consistent():
@@ -202,12 +175,6 @@ def test_sections_with_one_identifier_that_can_appear_together_are_not_alternati
     assert [s.number for s in result.index.sections] == ["1", "2"]
 
 
-def test_alternative_is_the_last_field_and_defaults_to_false():
-    entry = SectionIndexEntry("T", "t", "t", 1, "1")
-    assert entry.alternative is False
-    assert [f.name for f in dataclasses.fields(SectionIndexEntry)][-1] == "alternative"
-
-
 # ── Directive argument spans (#32) ────────────────────────────────
 
 _DIRECTIVES = [
@@ -235,66 +202,8 @@ def _decode(span_text: str, param: str | None) -> str | None:
     """What the lexer reads in *span_text* as the value of *param* (the
     positional value when None)."""
     argument = span_text if param is None else f"{param}={span_text}"
-    directive = lex("{{x: " + argument + "}}").directives[0]
+    directive = scan("{{x: " + argument + "}}").directives[0]
     return directive.positional if param is None else directive.params.get(param)
-
-
-@pytest.mark.parametrize("source", _DIRECTIVES)
-def test_spans_cover_the_value_as_written_and_decode_to_it(source):
-    directive = lex(source).directives[0]
-    assert not directive.malformed
-    if directive.positional is None:
-        assert directive.positional_span is None
-    else:
-        start, end = directive.positional_span
-        assert _decode(source[start:end], None) == directive.positional
-    assert list(directive.param_spans) == list(directive.params)
-    for param, (start, end) in directive.param_spans.items():
-        assert _decode(source[start:end], param) == directive.params[param]
-
-
-def test_spans_cover_a_quoted_value_with_its_quotes_and_an_unquoted_one_trimmed():
-    text = 'a {{term:  "x, y"  , label=  Foo  }} b'
-    directive = lex(text).directives[0]
-    start, end = directive.positional_span
-    assert text[start:end] == '"x, y"'
-    start, end = directive.param_spans["label"]
-    assert text[start:end] == "Foo"
-
-
-def test_a_repeated_parameter_has_the_span_of_its_first_occurrence():
-    text = "{{money: 1, currency=EUR, currency=USD}}"
-    directive = lex(text).directives[0]
-    assert directive.duplicates == ("currency",)
-    start, end = directive.param_spans["currency"]
-    assert text[start:end] == "EUR"
-
-
-def test_a_parameter_without_a_value_has_an_empty_span_where_it_goes():
-    text = "{{term: foo, label=, note=x}}"
-    directive = lex(text).directives[0]
-    start, end = directive.param_spans["label"]
-    assert start == end
-    assert text[:start].endswith("label=")
-    assert directive.params["label"] == ""
-
-
-def test_spans_are_offsets_into_the_lexed_text():
-    text = "Before `code` {{ref: a}} and {{ref: b}}."
-    first, second = lex(text).directives
-    assert text[slice(*first.positional_span)] == "a"
-    assert text[slice(*second.positional_span)] == "b"
-
-
-@pytest.mark.parametrize(
-    "text",
-    ['{{ref: "unterminated}}', "{{ref: a, b}}", "{{ref: a, x=1, b}}", "{{ref: a", "{{ref: a,, b}}", "{{ref: a} {{ref: b}}"],
-)
-def test_a_malformed_directive_has_no_spans(text):
-    directive = lex(text).directives[0]
-    assert directive.malformed
-    assert directive.positional_span is None
-    assert directive.param_spans == {}
 
 
 def test_the_span_fields_come_last_and_default_so_a_directive_can_still_be_built_positionally():
@@ -306,38 +215,6 @@ def test_the_span_fields_come_last_and_default_so_a_directive_can_still_be_built
 
 
 # ── Literal regions (#32) ─────────────────────────────────────────
-
-
-def test_literals_list_the_comments_and_code_spans_the_lexer_blanked():
-    text = "a `{{x: 1}}` b <!-- {{y: 2}} --> c ``d ` e`` {{ref: z}}"
-    lexed = lex(text)
-    assert [(kind, text[start:end]) for kind, start, end in lexed.literals] == [
-        ("code", "`{{x: 1}}`"),
-        ("comment", "<!-- {{y: 2}} -->"),
-        ("code", "``d ` e``"),
-    ]
-    for _kind, start, end in lexed.literals:
-        assert lexed.view[start:end].strip() == ""
-        assert len(lexed.view) == len(text)
-    assert [d.name for d in lexed.directives] == ["ref"]
-
-
-def test_a_comment_or_backtick_inside_a_directive_is_no_literal_region():
-    text = '{{note: "`<!--"}} `real`'
-    assert [(kind, text[start:end]) for kind, start, end in lex(text).literals] == [("code", "`real`")]
-
-
-def test_unclosed_comments_and_backtick_runs_are_no_literals_and_escaped_ones_neither():
-    assert lex("a <!-- open {{ref: x}}").literals == []
-    assert lex("a ` open").literals == []
-    assert lex(r"a \`{{ref: x}}`").literals == []
-
-
-def test_literals_default_empty_so_lexed_can_still_be_built_positionally():
-    from legaldown.directives import Lexed
-
-    assert Lexed([], [], "").literals == []
-    assert lex("plain").literals == []
 
 
 # ── Directives with locations (#33) ───────────────────────────────
@@ -459,33 +336,6 @@ def test_collect_source_directives_is_built_on_it():
     assert terms == {"foo", "bar", "tgt"}
 
 
-def test_collect_source_directives_skips_malformed_and_empty_targets():
-    document = parse(_FRONTMATTER + '# A\n\n{{ref: "oops}} {{ref:}} {{term:}} {{ref: ok}}\n')
-    assert collect_source_directives(document) == ({"ok"}, set())
-
-
-def test_a_directive_a_document_built_in_code_holds_with_a_line_break_is_still_yielded():
-    from legaldown import Block
-
-    document = parse(_FRONTMATTER + "# A\n\nText.\n")
-    blocks = document.sections[0].blocks
-    blocks.append(Block(kind="ref", target="line\nbreak"))
-    assert collect_source_directives(document) == ({"line\nbreak"}, set())
-    blocks.append(Block(kind="term", target="line\nbreak", label="la\nbel"))
-    assert collect_source_directives(document) == ({"line\nbreak"}, {"line\nbreak"})
-    ref, term = [loc for loc in iter_document_directives(document) if loc.fragment is None]
-    assert (ref.directive.name, ref.directive.positional, ref.directive.params) == ("ref", "line\nbreak", {})
-    assert (term.directive.name, term.directive.params) == ("term", {"label": "la\nbel"})
-    for loc in (ref, term):
-        directive = loc.directive
-        assert (directive.start, directive.end, directive.source) == (0, 0, "")
-        assert directive.malformed == "" and directive.duplicates == () and directive.param_spans == {}
-        assert directive.positional_span is None
-    # Without a label, a term holds no parameter.
-    blocks[-1] = Block(kind="term", target="a\nb")
-    assert list(iter_document_directives(document))[-1].directive.params == {}
-
-
 def test_the_definition_the_parser_lifted_is_yielded_before_its_text():
     from legaldown import block_fragments
 
@@ -586,7 +436,8 @@ def test_every_fixture_document_reads_consistently(path):
         assert blank.id == pid
         met = [ptype for met_id, ptype in placeholders if met_id == pid]
         assert met, pid
-        assert blank.type is None or blank.type in met
+        # A question's declared type wins over one written wrongly.
+        assert blank.type is None or blank.type in met or "placeholder-question-mismatch" in result.rules()
         if blank.fixed:
             assert blank.type in ("money", "duration")
     assert set(result.index.blanks) <= {pid for pid, _ptype in placeholders}

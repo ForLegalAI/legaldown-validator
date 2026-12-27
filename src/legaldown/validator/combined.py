@@ -1,515 +1,492 @@
-"""The combined document (§12.2, §15.7.2 step 7, §16.11): the document with the fragments its include
-paragraphs take in spliced in where they stand, for the checks that look across them (#117).
-
-§16.11 requires the combined document to be validated, and ``validate`` does so by running its checks over
-it. The document is built from the parsed fragments (``Files`` reads and parses each once), not from their
-text: the blocks of a fragment are the ones the file was parsed to, shared and never copied, and each
-combined section and block remembers where it came from (``Combined.section_origin``, ``block_origin``), so
-that a finding is placed at its line in its own file (``CombinedLocator``) and a unit has the presence it has
-there (``CombinedUnits``). A document built from a dict or edited since it was parsed has no text to splice,
-and has these as much as any other.
-
-The splice is what splicing the text parses to (§12.2: "spliced verbatim at the directive position"): the
-include paragraph stays where it is, the preamble of the fragment follows it, its sections after those, and
-what comes after the include in the document goes on in the last section of the expansion. It differs from
-a splice of the text only for a fragment that is itself malformed, since each file keeps its own structure:
-a fence a fragment leaves open does not swallow the document that follows, and a list the fragment ends
-with is not continued by one the document starts after it. Assembly writes the fragments as files of their
-own too. The markers are read over the combined structure, as a splice of the text would read them (a
-fragment's first paragraph, spliced into a section, is a paragraph of that section: it may carry an anchor),
-while a unit's presence is what its own file says (a section extends to the end of its file, §15.3).
-
-What is spliced is what the walk of the includes followed (``fragments._Walk``, ``Plan``), when the fragments are
-not past ``fragments.MAX_SPLICED_BLOCKS`` and ``MAX_SPLICED_LINES``. An include it did not follow (a file not read,
-refused, a cycle, a file that is no fragment, past a cap) stays the paragraph it is, and the combined document is
-*partial* (#141): what the fragments that were read say across the document is judged, and a finding that what is
-not in it may settle says so (``SETTLED_ELSEWHERE``).
-
-The LegalDown attachment files (§12.4) follow the body, in the order the attachments are declared, each a place
-of its own that is there when its attachment is (its ``when``, §15.3): the renderer puts them after the
-document, and they inherit its definitions, types and metadata, which only this pass has (#135). Each is
-appended when it was read and is a fragment in the sense of §12.2 (``FragmentFile.spliceable``), whatever the
-others are: an attachment is an appendix of its own, so one not read leaves the body and the others as they are.
-The include paragraphs of an attachment file are followed as a fragment's are, outside a template (#141): what
-they take in is part of the attachment (``Combined.unit_of``).
-
-A path is judged against the document root from the directory of the file it is written in (``Combined.base_of``),
-so that a fragment's ``../x.png`` is read from the fragment's place, not the document's (#135).
-"""
+"""The checks across the combined document (§12.2): identifiers, references,
+definitions, blanks, questions, and the final check (§16.3–§16.5, §16.11, §16.12, §T10)."""
 from __future__ import annotations
 
-import posixpath
-import sys
-from collections import Counter
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from collections import defaultdict
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 
-from ..directives import Lexed
-from ..models import Block, Document, Section
-from ..positions import Locator
-from .conditions import ALWAYS, Presence
-from .helpers import legaldown_attachments
-from .patterns import FILE_SPELLING_DUPLICATE_RULE, SKIPPED_RULE
-from .result import Diagnostic, Spot
-from .units import FoundMarker, Units, find_markers, own_presence
-
-if TYPE_CHECKING:
-    from .fragments import Files, FragmentFile
+from ..directives import Directive
+from ..identifiers import generate_identifier, is_identifier
+from ..source import Item, Node, Section
+from .conditions import ALWAYS, DECISION_TYPES, VALUE_TYPES, Presence
+from .content import PLACEHOLDER_TYPES, _hide_comments, fixed_by
+from .metadata import EXCLUDED_IDS, MetadataBlank, MetadataCheck, QuestionsCheck, contains_number
+from .parts import Anchor, Check, Definition, Part, Use, similar
 
 
 @dataclass(slots=True)
-class Plan:
-    """What the walk of the includes followed in a file (the document, or a fragment): for each include
-    paragraph of it that took in a fragment, by its (section, block) in the file, that fragment and the plan
-    of what it followed in turn. ``weave`` splices it."""
-    children: dict[tuple[int | None, int], tuple[FragmentFile, Plan]] = field(default_factory=dict)
+class Imported:
+    """What an amendment imports from its earlier documents (§7.5)."""
+
+    terms: dict[str, str] = field(default_factory=dict)
+    #: The chain ends at a document whose definitions no tool can read.
+    open_ended: bool = False
+    #: The files of the chain that were not read.
+    unread: list[object] = field(default_factory=list)
 
 
-@dataclass(eq=False, slots=True)
-class Instance:
-    """A place a file has in the combined document: the document itself (*path* ``""``, *number* 0) or a
-    fragment at one of its includes (a fragment included twice is in two places), numbered in the order
-    they are spliced. *parent* is the place holding the include paragraph and *at* its (section, block) in
-    the file of *parent*; they give the presence of the include (§15.3), which the whole fragment has. An
-    attachment file (§12.4) has no *parent*: *attachment* is its entry in ``metadata.attachments``, whose ``when``
-    is its presence. *headed*: the file stands under a heading, so that what is before its own first one is text of a
-    section and not of the preamble (§5.7): a fragment included in a section, and every attachment file, whose heading
-    is made of its ``title`` (§12.4) and is there whatever the answers remove."""
-    number: int
-    path: str
-    document: Document
-    where: Locator
-    parent: Instance | None = None
-    at: tuple[int | None, int] = (None, 0)
-    attachment: int | None = None
-    headed: bool = False
+class CombinedCheck:
+    def __init__(self, check: Check, metadata: MetadataCheck, imported: Imported | None = None) -> None:
+        self.check = check
+        self.metadata = metadata
+        self.imported = imported
+        self.questions = check.questions
+        #: The places of each blank, those of the frontmatter first.
+        self.blanks: dict[str, list[Blank]] = {}
+        self._judged: dict[tuple[str, str, Presence], bool] = {}
 
-    def spot(self, line: int | None) -> int | None:
-        """*line* of this file, as a diagnostic names it: the file goes with a line of a fragment."""
-        return line if not self.path else Spot(line, self.path, self.number)
+    def run(self) -> None:
+        self._sections()
+        self._anchors()
+        self._definitions()
+        self._blanks()
+        self._references()
+        self._usage()
+        self._presences()
+        self._text_after_includes()
+        if self.check.final:
+            self._final()
 
+    # ── Anchors (§5.5, §5.6) ──────────────────────────────────────
 
-@dataclass(eq=False, slots=True)
-class Combined:
-    """The combined document (*document*) and where its parts are from: *section_origin* has each of its
-    sections as the (place, section index) it is a copy of, and *block_origin* each block of the preamble
-    (first) and of the sections, as the (place, section index or None, block index) of the file it is
-    from. *where* is the locator of the document the includes are in; *instances* are the places of its
-    files; *files* and *lex_fragment* are the validation's, so that nothing is read or lexed twice.
-    *template* is whether that document is a template (§15.1): the combined pass judges as it does, since the
-    assembler decides so from the document alone. *imports* is what the validation of the document imported
-    from the files it names (``core._check``), for the combined pass not to ask again. *attachments_out* is how
-    many of its LegalDown attachment files are not in it (not read, or not a fragment), which the checks that need
-    all of them (``question-unused``) wait for."""
-    document: Document
-    where: Locator
-    files: Files | None
-    lex_fragment: Callable[[str], Lexed]
-    instances: list[Instance]
-    section_origin: list[tuple[Instance, int]]
-    block_origin: list[list[tuple[Instance, int | None, int]]]
-    template: bool = False
-    imports: dict[Any, Any] = field(default_factory=dict)
-    attachments_out: int = 0
-    #: Whether an include paragraph of the document or of a fragment was not followed into a fragment (not read,
-    #: refused, a cycle, not a fragment, past a cap, or in a template's fragment): it stays the paragraph it is, and
-    #: what it would bring in is not in the combined document (#141).
-    partial: bool = False
-    #: Whether, in a *partial* one, an include not followed may bring content in (``fragments._Walk.may_bring``): only
-    #: then does a finding that it may settle say so (``NOT_IN_IT``).
-    settles: bool = False
-    #: Of each fragment that was read and is not one (§12.2: it is reported and not spliced), the file and line of the
-    #: include that first named it, for its findings to be put there (``position``).
-    met_at: dict[str, tuple[str, int | None]] = field(default_factory=dict)
-    #: The findings of the document's own pass (by ``id``) that it keeps although their rules are not ``HOST_ONLY``:
-    #: the path rules on the includes of an attachment file left out of the combined document for its size.
-    kept: set[int] = field(default_factory=set)
-    #: The findings of the combined pass (by their index among its diagnostics) that nothing it lacks could settle
-    #: (``_Recorder.unsettleable``): a partial document does not say that what is not in it may (``NOT_IN_IT``).
-    unsettleable: set[int] = field(default_factory=set)
-    #: What the document's own pass read the link reference definitions of its files as (``paths.ReferenceImages``),
-    #: for the combined pass not to read them again (#121).
-    definition_reads: dict[Any, Any] = field(default_factory=dict)
-    _markers: list[FoundMarker] | None = None
-    _local: dict[Instance, list[FoundMarker]] = field(default_factory=dict)
-    _first: dict[str, int] = field(default_factory=dict)
-    _entries: dict[str, int] = field(default_factory=dict)
+    def _sections(self) -> None:
+        """Collect the anchors of every file."""
+        anchors = self.check.anchors
+        for part in self.check.parts:
+            for section in part.file.sections:
+                marker = section.marker
+                line = section.heading.start
+                presence = part.presence_of(section)
+                if marker.identifier and marker.well_formed:
+                    anchors.append(Anchor(marker.identifier, "section", part, line, presence, unit=section))
+                    continue
+                title = section.text.text
+                if section.text.markers.marker is not None:
+                    title = title[:section.text.markers.span[0]]
+                identifier, lossy = generate_identifier(title)
+                if lossy:
+                    self.check.report("anchor-lossy-slug", part, line, (
+                        f"the automatic identifier '{identifier}' of the heading lost letters; write one with '{{#...}}'"
+                    ))
+                anchors.append(Anchor(identifier, "section", part, line, presence, automatic=True, unit=section))
+            for unit, identifier, line in placed_anchors(part, self.check):
+                kind = "item" if isinstance(unit, Item) else "paragraph"
+                anchors.append(Anchor(identifier, kind, part, line, part.presence_of(unit), unit=unit))
 
-    def of_block(self, section: int | None, block: int) -> tuple[Instance, int | None, int]:
-        """The place, section index and block index in its file of block *block* of the preamble
-        (*section* None) or of section *section*."""
-        return self.block_origin[0 if section is None else section + 1][block]
+    def _anchors(self) -> None:
+        check, together = self.check, self.questions.together
+        # The anchors of each identifier so far: attachments, written ones and automatic ones, by presence.
+        named: dict[tuple[str, str], dict[Presence, list[Anchor]]] = defaultdict(dict)
 
-    @staticmethod
-    def unit_of(place: Instance) -> Instance:
-        """The attachment file *place* is in, itself or through the includes that brought it in (#141), else *place*."""
-        root = place
-        while root.parent is not None:
-            root = root.parent
-        return root if root.attachment is not None else place
+        def first(identifier: str, kind: str, presence: Presence) -> Anchor | None:
+            """The first anchor of this kind that can appear together with a unit of *presence*."""
+            return next((those[0] for each, those in named[identifier, kind].items() if together(each, presence)), None)
 
-    @property
-    def attached(self) -> frozenset[int]:
-        """The entries of ``metadata.attachments`` whose file is in the combined document."""
-        return frozenset(place.attachment for place in self.instances if place.attachment is not None)
+        for anchor in sorted(
+            check.anchors, key=lambda each: (each.kind != "attachment", *check.position(each.part, each.line))
+        ):
+            identifier, presence = anchor.identifier, anchor.presence
+            if not self.questions.satisfiable(presence):
+                continue  # (it never appears)
+            kind = "automatic" if anchor.automatic else "attachment" if anchor.kind == "attachment" else "written"
+            if kind != "automatic":
+                attachment, other = first(identifier, "attachment", presence), first(identifier, "written", presence)
+                if kind == "attachment" and attachment is not None:
+                    check.report("attachment-id-duplicate", anchor.part, anchor.line, (
+                        f"another attachment has the id '{identifier}'"
+                    ))
+                elif attachment is not None:
+                    check.report("attachment-id-collision", attachment.part, attachment.line, (
+                        f"the id '{identifier}' of the attachment is also that of a {anchor.kind} (line {anchor.line})"
+                    ))
+                if other is not None:
+                    check.report("anchor-duplicate", anchor.part, anchor.line, (
+                        f"the identifier '{identifier}' is already used at line {other.line}"
+                        + (f" of {other.part.name}" if other.part is not anchor.part else "")
+                    ))
+            named[identifier, kind].setdefault(presence, []).append(anchor)
+        dropped = set()
+        for anchor in check.anchors:
+            if not anchor.automatic or not self.questions.satisfiable(anchor.presence):
+                continue
+            same = named[anchor.identifier, "automatic"]
+            if (
+                len(same[anchor.presence]) > 1
+                or any(each != anchor.presence and together(each, anchor.presence) for each in same)
+                or first(anchor.identifier, "attachment", anchor.presence)
+                or first(anchor.identifier, "written", anchor.presence)
+            ):
+                dropped.add(id(anchor))
+                check.report("anchor-autogen-collision", anchor.part, anchor.line, (
+                    f"the heading gets no identifier, because '{anchor.identifier}' is also that of another place; "
+                    "write one with '{#...}' where something refers to it"
+                ))
+        check.anchors = [anchor for anchor in check.anchors if id(anchor) not in dropped]
 
-    def place_of(self, section: int | None, block: int) -> Instance:
-        """The place that holds the part at *section* and *block* of the combined document: a heading when
-        *block* is negative, a block of the preamble when *section* is None."""
-        if block < 0 and section is not None:
-            return self.section_origin[section][0]
-        return self.of_block(section, block)[0]
+    # ── Definitions (§7.2) ────────────────────────────────────────
 
-    def base_of(self, section: int, block: int) -> str:
-        """The directory, from the document's, of the file that holds the part at *section* and *block* of the
-        combined document (``""``: the document itself): a heading when *block* is negative, a block of the
-        preamble when *section* is."""
-        return posixpath.dirname(self.place_of(None if section < 0 else section, block).path)
+    def _definitions(self) -> None:
+        check, together = self.check, self.questions.together
+        written: dict[str, dict[Presence, None]] = defaultdict(dict)
+        for each in check.definitions:
+            if not each.automatic:
+                written[each.identifier][each.presence] = None
+        earlier: dict[tuple[str, bool], dict[Presence, None]] = defaultdict(dict)
+        for each in check.definitions:
+            identifier, presence = each.identifier, each.presence
+            before = earlier[identifier, each.automatic]
+            if any(together(other, presence) for other in before):
+                if each.automatic:
+                    self._takes_no_identifier(each)
+                else:
+                    check.report("def-duplicate-id", each.part, each.line, (
+                        f"another definition has the identifier '{identifier}'"
+                    ))
+            elif each.automatic and any(together(other, presence) for other in written[identifier]):
+                self._takes_no_identifier(each)
+            before[presence] = None
+        if self.imported is not None:
+            for each in check.definitions:
+                if each.identifier in self.imported.terms:
+                    check.report("amend-def-override", each.part, each.line, (
+                        f"the definition replaces \"{self.imported.terms[each.identifier]}\" of an earlier document"
+                    ))
 
-    def markers(self) -> list[FoundMarker]:
-        """The markers of the combined document (``find_markers``): read over its structure, as a splice of the
-        text would be (§12.2), but for a file that is under a heading of its own (``Instance.headed``). Each is also
-        kept as the file it is in has it, at its own section and block (``local_markers``), for the presence of the
-        units there."""
-        if self._markers is None:
-            headed = {index for index, (place, _section, _block) in enumerate(self.block_origin[0]) if place.headed}
-            self._markers = find_markers(self.document, self.lex_fragment, headed=headed)
-            for marker in self._markers:
-                place, section, block = self.of_block(marker.section, marker.block)
-                self._local.setdefault(place, []).append(replace(marker, section=section, block=block))
-        return self._markers
+    def _takes_no_identifier(self, each: Definition) -> None:
+        self.check.report("def-autogen-collision", each.part, each.line, (
+            f"the automatic identifier '{each.identifier}' is also that of another definition; write one"
+        ))
 
-    def local_markers(self, place: Instance) -> list[FoundMarker]:
-        """The markers of the combined document that are in the file at *place*, at their section and block there."""
-        self.markers()
-        return self._local.get(place, [])
+    # ── References ────────────────────────────────────────────────
 
-    def _entry(self, file: str) -> int:
-        """The first entry of the attachments that names *file* (as ``Diagnostic.file`` has it), or past them all."""
-        if not self._entries:
-            self._entries.update({"": len(self.document.metadata.attachments)})
-            for index, _attachment, written in reversed(legaldown_attachments(self.document.metadata)):
-                relative = self.files.relative(written) if self.files is not None else None
-                if relative is not None:
-                    self._entries[relative] = index
-        return self._entries.get(file, self._entries[""])
+    def _references(self) -> None:
+        check = self.check
+        anchors: dict[str, dict[Presence, None]] = defaultdict(dict)
+        attachments: dict[str, dict[Presence, None]] = defaultdict(dict)
+        terms: dict[str, dict[Presence, None]] = defaultdict(dict)
+        for anchor in check.anchors:
+            (attachments if anchor.kind == "attachment" else anchors)[anchor.identifier][anchor.presence] = None
+        for each in check.definitions:
+            terms[each.identifier][each.presence] = None
+        for identifier in self.imported.terms if self.imported is not None else ():
+            terms[identifier][ALWAYS] = None
+        numbers: dict[str, list[str]] = defaultdict(list)
+        for entry in self.metadata.attachments:
+            if (number := entry.texts.get("number", "").strip()) and "id" in entry.texts:
+                numbers[entry.texts["id"]].append(number)
+        for use in check.uses:
+            name, value = use.directive.name, use.value
+            if name == "ref":
+                self._reference(use, anchors, "ref-broken", "section, item or paragraph", attachments)
+            elif name == "term":
+                self._reference(use, terms, "term-undefined", "definition")
+            elif name == "attach" and self._attachments_known():
+                self._reference(use, attachments, "attach-undeclared", "attachment")
+                label = use.directive.params.get("label", "")
+                for number in numbers.get(value, []) if label else []:
+                    if not contains_number(label, number):
+                        check.report("attachment-number-mismatch", use.part, use.line, (
+                            f"the label '{label}' does not contain the number '{number}' of the attachment"
+                        ))
+                        break
+            elif name == "party":
+                self._party(use)
 
-    def position(self, diagnostic: Diagnostic, number: int | None) -> tuple[int, ...]:
-        """Where a finding is in the combined document, to put the findings in its order: a line of the document
-        at itself, a line of a fragment at the include paragraph that took it in (the outermost one, if it is nested),
-        after the findings at that line, those of one line of the fragment together. A fragment included more than
-        once is at its first place, as its findings are kept once. *number* is the place of the fragment the finding
-        was made at, if it was; a finding of the document's own pass in a fragment (its shape, say) has none."""
-        return self._position(diagnostic.file, diagnostic.line, number)
-
-    def _position(self, file: str, line: int | None, number: int | None) -> tuple[int, ...]:
-        if not self._first:
-            for place in reversed(self.instances):
-                self._first[place.path] = place.number
-        if number is not None:
-            number = self._first[self.instances[number].path]
-        elif file:
-            number = self._first.get(file)
-            if number is None and file in self.met_at:  # a fragment not spliced: at the include that named it
-                return self._position(*self.met_at[file], None)
-            if number is None:  # a file that is not in it: an attachment file not spliced, after the body (§15.7.2)
-                return (sys.maxsize, self._entry(file), line or 0, 0, 0, 0)
-        if number is None:
-            return (line or 0, 0, 0, 0, 0, 0)
-        top = self.instances[number]
-        if top.attachment is not None:  # after the body, in the order the attachments are declared
-            return (sys.maxsize, top.attachment, line or 0, 0, 0, 0)
-        while top.parent is not None and top.parent.parent is not None:
-            top = top.parent
-        assert top.parent is not None
-        if top.parent.attachment is not None:  # in an attachment file, at the include that took it in (#141)
-            return (sys.maxsize, top.parent.attachment, top.parent.where.block(*top.at) or 0, 1, number, line or 0)
-        return (self.where.block(*top.at) or 0, 1, number, line or 0, 0, 0)
-
-
-def weave(
-    document: Document,
-    where: Locator,
-    plan: Plan,
-    files: Files | None,
-    lex_fragment: Callable[[str], Lexed],
-    attachments: Sequence[tuple[int, FragmentFile, Plan]] = (),
-    *,
-    partial: bool = False,
-) -> Combined:
-    """The combined document of *document*, with the fragments of *plan*, what the walk of its includes
-    followed, spliced in at their include paragraphs. *where* is the document's own. *attachments* are the
-    LegalDown attachment files to follow the body (§12.4), each with its entry in ``metadata.attachments``, in
-    the order they are declared."""
-    sections: list[Section] = []
-    preamble: list[Block] = []
-    instances: list[Instance] = []
-    section_origin: list[tuple[Instance, int]] = []
-    block_origin: list[list[tuple[Instance, int | None, int]]] = [[]]
-    blocks, origin = preamble, block_origin[0]  # where the blocks go: the last section of what is spliced
-
-    def splice(place: Instance, plan: Plan) -> None:
-        nonlocal blocks, origin
-        source = place.document
-        for section in (None, *range(len(source.sections))):
-            if section is not None:
-                blocks, origin = [], []
-                sections.append(replace(source.sections[section], blocks=blocks))
-                section_origin.append((place, section))
-                block_origin.append(origin)
-            for index, block in enumerate(source.preamble if section is None else source.sections[section].blocks):
-                blocks.append(block)
-                origin.append((place, section, index))
-                if (followed := plan.children.get((section, index))) is not None:
-                    fragment, child = followed
-                    taken = Instance(len(instances), fragment.path, fragment.document, fragment.where, place, (section, index),
-                                     headed=place.headed or section is not None)
-                    instances.append(taken)
-                    splice(taken, child)
-
-    host = Instance(0, "", document, where)
-    instances.append(host)
-    splice(host, plan)
-    for index, fragment, followed in attachments:  # the last section of the body takes the first one's preamble
-        taken = Instance(len(instances), fragment.path, fragment.document, fragment.where, attachment=index,
-                         headed=True)
-        instances.append(taken)
-        splice(taken, followed)
-    return Combined(
-        document=replace(document, sections=sections, preamble=preamble, source_map=None),
-        where=where,
-        files=files,
-        lex_fragment=lex_fragment,
-        instances=instances,
-        section_origin=section_origin,
-        block_origin=block_origin,
-        partial=partial,
-    )
-
-
-class CombinedLocator:
-    """The lines of the combined document's parts (``positions.Locator``): each is looked for in the file
-    it is from, by the section and block it has there, and the line of a fragment's part is a ``Spot``
-    that names the file. The document's own are plain lines. What is not about the body (the frontmatter) is
-    the document's own ``Locator``'s."""
-
-    def __init__(self, combined: Combined) -> None:
-        self._combined = combined
-        self._host = combined.where
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._host, name)
-
-    def heading(self, section: int) -> int | None:
-        place, local = self._combined.section_origin[section]
-        return place.spot(place.where.heading(local))
-
-    def block(self, section: int | None, index: int) -> int | None:
-        place, local, block = self._combined.of_block(section, index)
-        return place.spot(place.where.block(local, block))
-
-    def find(
-        self,
-        section: int | None,
-        index: int,
-        needle: str,
-        fragment: int | None = None,
-        offset: int = 0,
-        *,
-        nth: int = 0,
-    ) -> int | None:
-        place, local, block = self._combined.of_block(section, index)
-        return place.spot(place.where.find(local, block, needle, fragment, offset, nth=nth))
-
-    def fragment_lines(self, section: int | None, index: int, fragment: int) -> tuple[int, list[str], str] | None:
-        place, local, block = self._combined.of_block(section, index)
-        found = place.where.fragment_lines(local, block, fragment)
-        return None if found is None else (place.spot(found[0]), found[1], found[2])
-
-    def definition(self, section: int | None, index: int, ordinal: int) -> int | None:
-        place, local, block = self._combined.of_block(section, index)
-        return place.spot(place.where.definition(local, block, ordinal))
-
-    def lifted(self, section: int | None, index: int, needle: str) -> int | None:
-        place, local, block = self._combined.of_block(section, index)
-        return place.spot(place.where.lifted(local, block, needle))
-
-
-class CombinedUnits:
-    """The presence of every unit of the combined document (``units.Units``, §15.3). A unit has the presence
-    it has in its own file, with the sections and list items around it there (a section extends to the end
-    of its file, so a block of the document after an include does not take the presence of the last section
-    of the fragment), and that of the include paragraphs it was brought in by: a fragment is there when its
-    include paragraph is."""
-
-    def __init__(self, combined: Combined, questions: Any, *, template: bool) -> None:
-        self._combined = combined
-        self._questions = questions
-        self._template = template
-        self._units: dict[Instance, Units] = {}  # of each place
-        self._context: dict[Instance, Presence] = {}  # of each place
-
-    def _of(self, place: Instance) -> Units:
-        if place not in self._units:
-            self._units[place] = Units(
-                place.document, self._combined.local_markers(place), self._questions, template=self._template
+    def _attachments_known(self) -> bool:
+        """False when the frontmatter does not say which attachments there are (§3.1)."""
+        if self.check.standalone:
+            return True
+        front = self.check.main.file.frontmatter
+        if front is not None and front.error is not None:
+            return False
+        value = None if front is None else front.root.get("attachments")
+        return value is None or value.kind in ("none", "list") and all(
+            item.kind == "map" and (
+                item.get("id") is None or item.get("id").kind in ("text", "none")  # type: ignore[union-attr]
+                and not self.metadata.has_blank(item.get("id"))
             )
-        return self._units[place]
+            for item in value.items
+        )
 
-    def _brought_in_by(self, place: Instance) -> Presence:
-        """The presence of the include paragraphs the fragment at *place* is in, or of the entry of the attachment."""
-        if place.parent is None and place.attachment is None:
-            return ALWAYS
-        if place not in self._context:
-            if place.attachment is not None:  # an attachment is there when its entry is (§15.3)
-                when = self._combined.document.metadata.attachments[place.attachment].when
-                self._context[place] = own_presence(when, self._questions)
+    def _reference(
+        self, use: Use, declared: dict[str, dict[Presence, None]], rule: str, what: str,
+        attachments: dict[str, dict[Presence, None]] | None = None,
+    ) -> None:
+        check, value = self.check, use.value
+        found = declared.get(value)
+        if not found:
+            if attachments and value in attachments:
+                check.report("ref-targets-attachment", use.part, use.line, (
+                    f"'{value}' is an attachment: write '{{{{attach: {value}}}}}'"
+                ))
+            elif rule != "attach-undeclared" and check.fragments_unread:
+                pass  # an unread file may declare it (§17.2)
+            elif rule == "ref-broken" and not self._attachments_known() or rule == "term-undefined" and self._in_earlier_document(use):
+                pass
             else:
-                assert place.parent is not None
-                section, block = place.at
-                self._context[place] = self._brought_in_by(place.parent) | self._of(place.parent).presence(
-                    section, block, 0
-                )
-        return self._context[place]
+                check.report(rule, use.part, use.line, (
+                    f"no {what} has the identifier '{value}'" if value else f"'{{{{{use.directive.name}:}}}}' names no {what}"
+                ) + similar(value, declared), host=True)
+            return
+        if use.in_note or self._safe(rule, value, found, use.presence):
+            return
+        if rule != "attach-undeclared" and check.fragments_unread:
+            return
+        check.report("condition-reference-unsafe", use.part, use.line, (
+            f"for some answers, '{use.directive.source}' is present and the {what} '{value}' is not"
+        ), host=True)
 
-    def enclosing(self, section: int) -> Presence:
-        place, local = self._combined.section_origin[section]
-        return self._of(place).enclosing(local) | self._brought_in_by(place)
+    def _safe(self, rule: str, identifier: str, declared: Iterable[Presence], presence: Presence) -> bool:
+        """``Questions.safe``, once for the references of one presence to one identifier."""
+        key = (rule, identifier, presence)
+        if key not in self._judged:
+            self._judged[key] = self.questions.safe(declared, presence)
+        return self._judged[key]
 
-    def enclosing_unit(self, section: int | None, block: int, fragment: int | None) -> Presence:
-        place, local, index = self._combined.of_block(section, block)
-        return self._of(place).enclosing_unit(local, index, fragment) | self._brought_in_by(place)
+    def _in_earlier_document(self, use: Use) -> bool:
+        """What an amendment says of a term that it does not find (§7.5)."""
+        imported = self.imported
+        if imported is None:
+            return False
+        if imported.unread:
+            for each in imported.unread:
+                each.blocks_final = True  # type: ignore[attr-defined]
+            return True
+        if imported.open_ended and use.directive.params.get("label"):
+            self.check.report("amend-term-unresolvable", use.part, use.line, (
+                f"'{use.value}' may be defined in the amended agreement, which is not read; the label is printed"
+            ))
+            return True
+        return False
 
-    def own(self, section: int | None, block: int, fragment: int | None) -> Presence:
-        place, local, index = self._combined.of_block(section, block)
-        return self._of(place).own(local, index, fragment)
+    def _party(self, use: Use) -> None:
+        parties = {} if self.check.standalone else self.metadata.parties
+        if parties is not None and use.value not in parties:
+            self.check.report("party-unknown", use.part, use.line, (
+                f"no party has the id '{use.value}'" if use.value else "'{{party:}}' names no party"
+            ) + similar(use.value, parties), host=True)
 
-    def presence(self, section: int | None, block: int | None = None, fragment: int | None = None) -> Presence:
-        if block is None:
-            if section is None:
-                return ALWAYS
-            place, local = self._combined.section_origin[section]
-            return self._of(place).presence(local) | self._brought_in_by(place)
-        place, local, index = self._combined.of_block(section, block)
-        return self._of(place).presence(local, index, fragment) | self._brought_in_by(place)
+    # ── Blanks (§10.7, §T2) ───────────────────────────────────────
+
+    def _blanks(self) -> None:
+        check, questions = self.check, self.questions
+        for found in self.metadata.blanks:
+            self._add_blank(Blank(found.directive, check.main, found.line, False, frontmatter=found))
+        for use in check.uses:
+            if use.directive.name == "placeholder":
+                self._add_blank(Blank(use.directive, use.part, use.line, use.in_note, use=use))
+        for identifier, places in self.blanks.items():
+            declared = questions.type(identifier)
+            first: tuple[str, str] | None = None
+            for place in places:
+                written = place.directive.params.get("type")
+                if declared in DECISION_TYPES:
+                    check.report("placeholder-question-mismatch", place.part, place.line, (
+                        f"'{identifier}' is a {declared} question, which a condition or '{{{{choose:}}}}' uses"
+                    ))
+                    continue
+                if declared in VALUE_TYPES and written is not None and written != declared:
+                    if written in PLACEHOLDER_TYPES:
+                        check.report("placeholder-question-mismatch", place.part, place.line, (
+                            f"the question '{identifier}' has the type {declared}, not {written}"
+                        ))
+                    continue
+                kind = declared or written or "text"
+                if kind not in PLACEHOLDER_TYPES:
+                    continue
+                fixed = fixed_by(place.directive, kind)
+                if first is None:
+                    first = kind, fixed
+                elif kind != first[0]:
+                    check.report("placeholder-type-inconsistent", place.part, place.line, (
+                        f"'{identifier}' has the type {first[0]} elsewhere, and {kind} here"
+                    ))
+                elif fixed and first[1] and fixed != first[1]:
+                    check.report("placeholder-type-inconsistent", place.part, place.line, (
+                        f"'{identifier}' is fixed to {first[1]} elsewhere, and to {fixed} here"
+                    ))
+                elif fixed and not first[1]:
+                    first = kind, fixed
+            if check.is_template and identifier in EXCLUDED_IDS and identifier not in questions.entries:
+                check.report("question-invalid", places[0].part, places[0].line, (
+                    f"'{identifier}' is no id for a blank of a template: other programs read it as a boolean or null"
+                ))
+        QuestionsCheck(check, self.metadata).run(
+            {name: [(place.directive, "") for place in places] for name, places in self.blanks.items()}
+        )
+
+    def _add_blank(self, blank: Blank) -> None:
+        identifier = blank.directive.positional or ""
+        if is_identifier(identifier):
+            self.blanks.setdefault(identifier, []).append(blank)
+
+    # ── Unused declarations ───────────────────────────────────────
+
+    def _usage(self) -> None:
+        check = self.check
+        if check.fragments_unread:
+            return  # an unread file may hold the only use (§17.2)
+        used: dict[str, set[str]] = defaultdict(set)
+        for use in check.uses:
+            if not use.in_note:
+                used[use.directive.name].add(use.value)
+        for each in check.definitions:
+            if each.identifier not in used["term"]:
+                check.report("def-unreferenced", each.part, each.line, (
+                    f"no '{{{{term:}}}}' refers to \"{each.term}\" ('{each.identifier}')"
+                ), host=True)
+        if check.standalone:
+            return
+        for entry in self.metadata.attachments:
+            identifier = entry.texts.get("id")
+            if identifier is not None and is_identifier(identifier) and identifier not in used["attach"]:
+                check.report("attachment-unreferenced", check.main, entry.lines["id"], (
+                    f"no '{{{{attach:}}}}' refers to the attachment '{identifier}'"
+                ))
+        root = self.metadata.root
+        questions = root.get("questions") if root is not None else None
+        asked = used["choose"] | used["placeholder"] | {
+            blank.directive.positional for blank in self.metadata.blanks
+        } | {condition.question for part in check.parts for condition in part.conditions.values()} | {
+            condition.question for entry in self.metadata.attachments for condition in entry.presence
+        }
+        for question, declared in questions.entries.items() if questions is not None and questions.kind == "map" else ():
+            if question not in asked:
+                check.report("question-unused", check.main, declared.key.line, f"nothing uses the question '{question}'")
+
+    # ── Presence (§T4) ────────────────────────────────────────────
+
+    def _presences(self) -> None:
+        check = self.check
+        if not check.is_template:
+            return
+        for part in check.parts:
+            for unit, line in conditional_units(part):
+                if not self.questions.satisfiable(part.presence_of(unit)):
+                    check.report("condition-never-true", part, line, (
+                        "no answers make this condition and those around it true, so the text can never appear"
+                    ))
+
+    # ── Text after an included file (§12.2) ───────────────────────
+
+    def _text_after_includes(self) -> None:
+        check = self.check
+        open_include: tuple[Part, int] | None = None
+        reported: set[int] = set()
+        for part, node in check.stream():
+            if part.role == "attachment":
+                break
+            include = check.main.includes.get(id(node)) if part is check.main else None
+            if include is not None:
+                if include.unread:
+                    open_include = None  # it may contain a heading
+                continue
+            if node.kind == "section":
+                open_include = None
+            elif open_include is not None and open_include[0] is not part and _is_text(node):
+                if id(open_include[0]) not in reported:
+                    reported.add(id(open_include[0]))
+                    check.report("include-text-after", check.main, open_include[1], (
+                        "text follows the included file and would belong to its last section; "
+                        "write it before the '{{include:}}' or in the file"
+                    ))
+                open_include = None
+            if part.role == "include" and part is not check.main and node.kind == "section":
+                line = next(each.line for each in check.main.includes.values() if each.part is part)
+                open_include = part, line
+
+    # ── The final check (§16.12) ──────────────────────────────────
+
+    def _final(self) -> None:
+        check = self.check
+        for blank in self.metadata.blanks:
+            check.report("placeholder-unfilled", check.main, blank.line, f"the blank '{blank.directive.positional or ''}' is not filled")
+        for use in check.uses:
+            if use.directive.name == "placeholder":
+                check.report("placeholder-unfilled", use.part, use.line, f"the blank '{use.value}' is not filled")
+            elif use.directive.name == "choose":
+                check.report("template-construct-present", use.part, use.line, "a '{{choose:}}' remains")
+        root = self.metadata.root
+        for line in self.metadata.choices:
+            check.report("template-construct-present", check.main, line, "a '{{choose:}}' remains")
+        if root is not None and "questions" in root.entries:
+            check.report("template-construct-present", check.main, root.entries["questions"].key.line, "'questions' remains")
+        for entry in self.metadata.attachments:
+            when = entry.value.get("when")
+            if when is not None and not when.empty:
+                check.report("template-construct-present", check.main, entry.lines["when"], "a condition remains")
+        for part in check.parts:
+            for node in part.file.nodes():
+                if node.note:
+                    check.report("template-construct-present", part, node.start, "a drafting note remains")
+                for text in node.texts:
+                    marker = text.markers.marker
+                    if marker is not None and marker.condition:
+                        check.report("template-construct-present", part, text.line(text.markers.span[0]), "a condition remains")
 
 
-#: The rules only the pass over the document itself can make (``merge_diagnostics``): what is about the
-#: includes and the files they name, which the combined document no longer holds as such, and what the
-#: combined document would judge by the wrong standard. ``heading-skip`` is the combined document's to
-#: judge (§12.2: a level a fragment fills is not skipped), which ``include-heading-skip`` does under every
-#: combination of answers; the shape of an attachment file (``attachment-has-frontmatter``,
-#: ``attachment-has-h1``) is judged of the file as it is, and the file is not spliced when it has either; and
-#: the Warning of §17.5 is for the whole validation, and ``ldv-file-spelling-duplicate`` for the paths the
-#: walk of the files followed (#123). (A path is judged against the document root from the
-#: directory of the file it is written in, which the combined pass does, ``Combined.base_of``.)
-HOST_ONLY: frozenset[str] = frozenset({
-    "heading-skip",
-    "include-file-missing",
-    "include-not-legaldown",
-    "include-cycle",
-    "include-has-frontmatter",
-    "include-has-h1",
-    "include-heading-skip",
-    "include-anchor-duplicate",
-    "template-fragment-invalid",
-    "attachment-has-frontmatter",
-    "attachment-has-h1",
-    FILE_SPELLING_DUPLICATE_RULE,
-    SKIPPED_RULE,
-})
+@dataclass(slots=True)
+class Blank:
+    """One well-formed ``{{placeholder:}}``, in the body (*use*) or in the frontmatter."""
 
-#: The rules whose verdict on a part of the document depends on what is declared elsewhere in it (§16.11):
-#: with the fragments in, the combined document says what the document alone cannot. Every other rule
-#: judges a part by itself, so that the two passes agree on a part of the document wherever it is
-#: (the combined pass is the one that reads the fragments' parts too). A rule that is in neither set
-#: is a bug in this list: the tests run both passes over every case and compare them.
-WHOLE_DOCUMENT_RULES: frozenset[str] = frozenset({
-    "ref-broken",
-    "ref-targets-attachment",
-    "term-undefined",
-    "amend-term-undefined",
-    "amend-term-unresolvable",
-    "condition-reference-unsafe",
-    "def-unreferenced",
-    "attachment-unreferenced",
-    "question-unused",
-    "definition-circular",
-    "definition-used-before-declaration",
-    "anchor-duplicate",
-    "attachment-anchor-duplicate",  # (the same, when the later heading is an attachment file's, §16.10)
-    "anchor-autogen-collision",
-    "def-duplicate-id",
-    "def-autogen-collision",
-    "attachment-id-collision",
-    "amend-def-override",
-    "placeholder-type-inconsistent",
-    "placeholder-question-mismatch",
-    # An absolute path or a URI scheme needs no base, so a fragment's is judged (and the document's definition of
-    # an image that only a fragment uses, which only the combined document sees to be used). (A path that leaves
-    # the root is judged from the directory of its file by either pass: it is in neither set.)
-    "path-not-relative",
-})
-
-#: The rules whose finding a part the combined document does not hold may settle: a declaration it makes (a section, a
-#: definition) or a use of one (a ``{{term:}}``, an ``{{attach:}}``). When the combined document is ``partial`` such a
-#: finding is still made, as the document's own pass made it of every part, and says that it is judged without the
-#: parts not read (``NOT_IN_IT``, #141). ``question-unused`` is not made at all (``core._check``), as before.
-SETTLED_ELSEWHERE: frozenset[str] = frozenset({
-    "ref-broken",
-    "term-undefined",
-    "amend-term-undefined",
-    "amend-term-unresolvable",
-    "def-unreferenced",
-    "attachment-unreferenced",
-    # (A reference that no declaration covers under some answers: an unconditional one may be among what is not in it.)
-    "condition-reference-unsafe",
-})
-
-#: What a finding of ``SETTLED_ELSEWHERE`` adds to its message in a ``partial`` combined document.
-NOT_IN_IT = (
-    " (The combined document was checked without the fragments of the includes that were not followed, "
-    "which may settle this; §17.5.)"
-)
-
-#: A rule of the combined pass that another rule of the document's pass reports for the same thing, at the
-#: same place: the combined pass says nothing of it where the owner has.
-#: Two section identifiers that clash across a fragment and the document are ``include-anchor-duplicate``'s.
-OWNED_BY: dict[str, str] = {"anchor-duplicate": "include-anchor-duplicate"}
+    directive: Directive
+    part: Part
+    line: int
+    in_note: bool
+    use: Use | None = None
+    frontmatter: MetadataBlank | None = None
 
 
-def merge_diagnostics(
-    host: list[Diagnostic], whole: list[Diagnostic], places: list[int | None], combined: Combined
-) -> list[Diagnostic]:
-    """What the validation of a document says once its combined document is validated too (§16.11): the
-    findings of *whole*, the pass over the combined document, which reads every part of the document and of
-    its fragments, each with the place of its fragment it was made at (*places*); and of *host*, the pass over
-    the document alone, those only it can make (``HOST_ONLY``), in the order of the combined document
-    (``Combined.position``).
+def _is_text(node: Node) -> bool:
+    """Whether a block is text for include-text-after: not a comment, a drafting note or a rule."""
+    if node.kind == "rule" or node.note:
+        return False
+    if node.kind == "html":
+        return bool(_hide_comments(node.raw).strip())
+    if node.kind == "paragraph":
+        return bool(node.texts[0].scan.view.replace("\x01", "").strip())
+    return True
 
-    A finding in a fragment that is included more than once is made once in each place: it is one finding. Of
-    the findings in the places of a fragment, those with one rule, file, line and message are kept as often as the
-    place that makes it most often makes it (two on a line of one place are two). Findings that differ, another
-    target or a message with what is of the place (``anchor-autogen-collision`` says ``part-2`` in one place and
-    ``part-3`` in the next), are each kept. What ``OWNED_BY`` names is left to its owner."""
-    owned = {(d.rule, d.file, d.line) for d in host if d.rule in OWNED_BY.values()}
-    merged: list[tuple[Diagnostic, int | None]] = []
-    made: dict[tuple[str, str, int | None, str], dict[int, int]] = {}  # of each finding, how often each place made it
-    kept: Counter[tuple[str, str, int | None, str]] = Counter()
-    for position, (d, number) in enumerate(zip(whole, places, strict=True)):
-        if d.rule in HOST_ONLY or (OWNED_BY.get(d.rule), d.file, d.line) in owned:
+
+def conditional_units(part: Part) -> list[tuple[Section | Item | Node, int]]:
+    """The units of a file with a valid condition of their own, and the line of each one's marker."""
+    found: list[tuple[Section | Item | Node, int]] = []
+    if not part.conditions:
+        return found
+    for node in part.file.nodes():
+        for text in node.texts:
+            if text.markers.marker is None or not text.markers.marker.condition:
+                continue
+            unit: Section | Item | Node | None = node
+            if node.kind == "section":
+                unit = node.section
+            elif isinstance(node.parent, Item):
+                unit = node.parent
+            if unit is not None and id(unit) in part.conditions:
+                found.append((unit, text.line(text.markers.span[0])))
+    return found
+
+
+def placed_anchors(part: Part, check: Check) -> list[tuple[Node | Item, str, int]]:
+    """The item and paragraph anchors of a file (§5.7): the unit, its identifier and the marker's line."""
+    from .content import ContentCheck
+
+    takes = ContentCheck(check, part).takes_anchors
+    found: list[tuple[Node | Item, str, int]] = []
+    for node in part.file.nodes():
+        if node.kind != "paragraph" or node.quotes:
             continue
-        if number is not None:
-            key = (d.rule, d.file, d.line, d.message)
-            made_here = made.setdefault(key, {})
-            made_here[number] = made_here.get(number, 0) + 1
-            if made_here[number] <= kept[key]:
-                continue  # a place has made it as often already
-            kept[key] = made_here[number]
-        if combined.partial and combined.settles and d.rule in SETTLED_ELSEWHERE and position not in combined.unsettleable:
-            d = replace(d, message=d.message + NOT_IN_IT)
-        merged.append((d, number))
-    merged += [(d, None) for d in host if d.rule in HOST_ONLY or id(d) in combined.kept]
-    merged.sort(key=lambda each: combined.position(*each))
-    return [d for d, _number in merged]
+        text = node.texts[0]
+        marker = text.markers.marker
+        if marker is None or not marker.identifier or not marker.well_formed or not takes(node):
+            continue
+        unit: Node | Item = node
+        if isinstance(node.parent, Item):
+            if node.parent.first_paragraph is not text:
+                continue
+            unit = node.parent
+        elif part.role == "main" and any(d.name == "include" and not d.malformed for d in text.scan.directives):
+            continue
+        found.append((unit, marker.identifier, text.line(text.markers.span[0])))
+    return found

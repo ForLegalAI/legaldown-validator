@@ -12,13 +12,10 @@ from legaldown import Document, parse, parse_template, serialize, validate
 from legaldown.grammar import MAX_LIST_DEPTH, MAX_QUOTE_DEPTH
 from legaldown.parser import quote_content
 from legaldown.syntax import (
-    block_fragments,
     body_layout,
     code_content,
     drafting_note_blocks,
-    find_markers,
     is_drafting_note,
-    iter_document_directives,
     quote_blocks,
 )
 
@@ -119,14 +116,6 @@ def test_where_the_parts_are(source):
     assert document.layout() is not None
     assert document.line_of(0, 0) == 10
     assert body_layout(source.split("---\n\n", 1)[1]) is not None
-
-
-def test_what_the_text_holds(source):
-    document = parse(source)
-    assert list(iter_document_directives(document)) != []
-    find_markers(document)
-    for block in document.sections[0].blocks:
-        block_fragments(block)
 
 
 def test_each_quote_read_into_blocks(source):

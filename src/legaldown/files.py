@@ -108,14 +108,6 @@ def _check_relative(path: str, depth: int | None = None) -> tuple[str, Literal["
     return normalized, None
 
 
-def relative_path_problem(path: str, *, depth: int | None = None) -> Literal["leads-out", "invalid"] | None:
-    """Why ``relative_path`` refuses *path*: ``"leads-out"`` when it is a relative path that
-    leads out of the document's directory (``../x``, §2.3), which is valid as a path though
-    not one a ``LoadFile`` is asked for (unless *depth* says it stays within the document
-    root); ``"invalid"`` when it is none (empty, absolute,
-    with a URI scheme or a drive letter, a backslash or a null byte, or the directory
-    itself); None when it is a path to read."""
-    return relative_path_check(path, depth=depth)[1]
 
 
 def relative_path_check(
@@ -180,7 +172,7 @@ def file_loader(base: str | os.PathLike[str], *, root: str | os.PathLike[str] | 
     A path that is absolute, leads out of *base* (§2.3), is no path at all (a
     null byte, a symbolic-link loop), or names no UTF-8 file reads as ``None``.
     The text is returned as written, with no line-break translation, since
-    assembly edits it byte for byte (§15.7.2).
+    assembly edits it byte for byte (§T7.2).
 
     With a document *root* (§2.3), a path may lead out of *base* as long as the file
     it names, once symbolic links are followed, is within the root: nothing outside
@@ -219,6 +211,17 @@ class _FileLoader:
         target = within(self._directory, relative, self._boundary)
         return None if target is None else os.path.normcase(str(target))
 
+    def find(self, relative: str) -> Literal["there", "missing", "outside"]:
+        """Whether the file is there, whatever it holds, or whether a symbolic link takes
+        it out of the directory or the root; its existence is then not told (§2.3)."""
+        target = within(self._directory, relative, self._boundary)
+        if target is None:
+            return "outside"
+        try:
+            return "there" if target.is_file() else "missing"
+        except (OSError, ValueError):
+            return "missing"
+
 
 def loader_identity(load_file: LoadFile, relative: str) -> str | None:
     """Which file *load_file* reads for *relative*, when it can say (a ``LoadFile`` with an ``identify``
@@ -239,10 +242,11 @@ def within(base: Path, relative: str, root: str | os.PathLike[str] | Path | None
     if not relative or posixpath.isabs(relative) or Path(relative).is_absolute():
         return None
     try:
-        directory = base.resolve()
-        target = (directory / relative).resolve()
-        boundary = directory if root is None else Path(root).resolve()
-    except (OSError, ValueError, RuntimeError):
+        # (``Path.resolve`` raises for a loop of symbolic links before Python 3.13.)
+        directory = Path(os.path.realpath(base))
+        target = Path(os.path.realpath(directory / relative))
+        boundary = directory if root is None else Path(os.path.realpath(root))
+    except (OSError, ValueError):
         return None
     return target if target.is_relative_to(boundary) else None
 

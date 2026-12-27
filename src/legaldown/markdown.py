@@ -10,25 +10,21 @@ from __future__ import annotations
 
 import re
 import string
-import unicodedata
 from bisect import bisect_left, bisect_right
-from contextlib import contextmanager
-from contextvars import ContextVar
-from enum import Flag
 from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator
+    from collections.abc import Callable, Iterable
 
     from .models import Block
 
-#: The first line that makes a quote a drafting note, letters in any case (§15.6).
+#: The first line that makes a quote a drafting note, letters in any case (§T6).
 DRAFTING_MARKER = "[!DRAFTING]"
 
 
 def is_drafting_marker(first_line: str) -> bool:
     """True if a quote's *first_line* (without the ``>`` marker) makes it a drafting note: exactly
-    ``[!DRAFTING]``, letters in any case (§15.6)."""
+    ``[!DRAFTING]``, letters in any case (§T6)."""
     return first_line.upper() == DRAFTING_MARKER
 
 
@@ -36,7 +32,7 @@ class DraftingNotes:
     """The drafting notes of a block, from its *quotes* (each one's first line and the indices of its
     fragments in ``block_fragments``, outermost first, as ``quote_ranges`` lists them): ``fragment in
     notes`` is whether a fragment is in one of them, which assembly removes before anything is
-    inserted (§15.7.2). A note in a note and a note without a fragment add nothing, so the ranges
+    inserted (§T7.2). A note in a note and a note without a fragment add nothing, so the ranges
     that are kept are ordered and disjoint, and the lookup is a bisect."""
 
     __slots__ = ("_spans", "_starts")
@@ -163,12 +159,6 @@ def split_lone_tag(text: str) -> str | None:
     return f"{first}\n{second}"
 
 
-# An HTML comment (CommonMark 0.31): ``<!-->``, ``<!--->``, or ``<!--``, text
-# not containing ``-->``, and ``-->``. The empty forms end at their own ``>``.
-# This is the definition; to scan text for comments, use comment_spans or
-# strip_comments below: with many unclosed ``<!--`` the regex is quadratic,
-# as each opener's ``.*?-->`` scans to the end of the text before it fails (#94).
-HTML_COMMENT_RE = re.compile(r"<!--(?:-?>|.*?-->)", re.DOTALL)
 
 
 def find_all(text: str, needle: str, *, overlapping: bool = False) -> list[int]:
@@ -245,14 +235,6 @@ def strip_comments(text: str, *, blank: bool = False) -> str:
 # letter, then anything up to the next ``>`` (before 0.30 it was capital
 # letters and whitespace); a CDATA section.
 _INLINE_ATTRIBUTE = r"""(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)"""
-INLINE_HTML_RE = re.compile(
-    r"<[A-Za-z][A-Za-z0-9-]*" + _INLINE_ATTRIBUTE + r"*\s*/?>"
-    r"|</[A-Za-z][A-Za-z0-9-]*\s*>"
-    r"|<\?.*?\?>"
-    r"|<![A-Za-z][^>]*>"
-    r"|<!\[CDATA\[.*?\]\]>",
-    re.DOTALL,
-)
 
 # What INLINE_HTML_RE reads on to a closer: for each opener, the closer, and the offset from the opener at which
 # the closer may start (a declaration needs its letter first). With no closer the pattern reads to the end of the
@@ -260,27 +242,7 @@ INLINE_HTML_RE = re.compile(
 _INLINE_HTML_CLOSERS = (("<?", "?>", 2), ("<![CDATA[", "]]>", 9), ("<!", ">", 3))
 
 
-def inline_html_unclosed(view: str) -> Callable[[int], bool]:
-    """A function of an offset in *view* that is True when a processing instruction, CDATA section or declaration
-    starting there has no closer after it, so INLINE_HTML_RE cannot match there and need not be tried. The last
-    closer of each kind is found once, so asking costs nothing that grows with the text."""
-    lasts = [(opener, view.rfind(closer), first) for opener, closer, first in _INLINE_HTML_CLOSERS]
 
-    def unclosed(at: int) -> bool:
-        for opener, last, first in lasts:
-            if view.startswith(opener, at):
-                return last < at + first
-        return False
-
-    return unclosed
-
-
-def is_comment_only(html: str) -> bool:
-    """True if raw HTML block text *html* holds nothing but comments (§8.6)
-    and whitespace: an unclosed ``<!--`` runs to its end."""
-    rest = strip_comments(html)
-    opened = rest.find("<!--")
-    return not (rest[:opened] if opened >= 0 else rest).strip()
 
 # A line ending (CommonMark): LF, CR, or CRLF. Other characters that
 # str.splitlines() breaks at — form feed, U+2028, … — are characters.
@@ -351,65 +313,6 @@ def normalize_label(label: str) -> str:
     breaks at its ends, each run of them one space, case-folded. ``[Foo  Bar]``
     and ``[foo bar]`` are one label."""
     return collapse_label_whitespace(label).casefold()
-
-
-class Reading(Flag):
-    """Whose reading of a link destination and label it is (#121): the specification's, which is the model's, or
-    that of pandoc (``-f commonmark``) or markdown-it. The path rules cover what any of them renders, so they judge
-    a definition or an image each of them reads (``validator.paths``); a flag, for ``Image.readers`` is a set of
-    them."""
-
-    SPEC = 1
-    PANDOC = 2
-    MDIT = 4
-
-
-READINGS = (Reading.SPEC, Reading.PANDOC, Reading.MDIT)
-
-#: What pandoc takes as the whitespace of a label: Unicode's space separators (category Zs, a no-break space and
-#: U+3000 among them) and the ASCII white space (Haskell's ``isSpace``). The specification has a space, a tab and
-#: the line breaks; markdown-it, Python's ``str.isspace`` (``label_key``).
-_PANDOC_SPACE_RE = re.compile("[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]+")
-
-
-def label_key(label: str, reading: Reading = Reading.SPEC) -> str:
-    """The key a link label is matched by as *reading* matches it (``normalize_label`` is the specification's):
-    without the white space at its ends, each run of it one space, case-folded, each as that renderer does.
-    pandoc reads its input as NFC, so ``é`` and ``e`` with an acute accent are one label, and folds with
-    ``casefold`` after it (which is why the ``ΐ`` of U+0390 is its decomposition's, and not an upper case's that
-    is written as three characters); markdown-it folds with ``lower().upper()``, so ``ı`` is ``I`` to it. Both
-    are brute-forced against the renderers over every code point (``test_path_definitions_differential``)."""
-    if reading is Reading.PANDOC:
-        collapsed = _PANDOC_SPACE_RE.sub(" ", label).strip(" ")
-        return (collapsed if collapsed.isascii() else unicodedata.normalize("NFC", collapsed)).casefold()
-    if reading is Reading.MDIT:
-        return " ".join(label.split()).lower().upper()
-    return normalize_label(label)
-
-#: What ``split_link_definitions`` reads link reference definitions as. Only ``definitions_read_as`` sets it, and
-#: only the parser's reparse for the path rules (``validator.path_definitions``) does that: the model is the
-#: specification's.
-_READING: ContextVar[Reading] = ContextVar("link_definitions_reading", default=Reading.SPEC)
-
-
-@contextmanager
-def definitions_read_as(reading: Reading) -> Iterator[None]:
-    """A context in which ``split_link_definitions`` reads the destinations of the link reference definitions as
-    *reading* does, and the parser keeps no quote's content (``parser.quote_content``): for one reparse of a document,
-    whose result is plain data once it leaves the ``with``. Readings do not nest."""
-    if _READING.get() is not Reading.SPEC:
-        raise RuntimeError("link definitions are read as one reading at a time")
-    token = _READING.set(reading)
-    try:
-        yield
-    finally:
-        _READING.reset(token)
-
-
-def link_definitions_reading() -> Reading:
-    """The reading ``definitions_read_as`` set: ``SPEC`` outside it. Asked by ``split_link_definitions`` and by
-    ``parser.quote_content``, which keeps no content read as another."""
-    return _READING.get()
 
 
 def no_blank_lines(text: str) -> str:
@@ -501,16 +404,6 @@ def skip_line_space(text: str, at: int) -> int:
     return at
 
 
-def back_line_space(text: str, at: int) -> int:
-    """The offset where the spaces and tabs and at most one line break that end at ``text[at]`` begin: the
-    gap ``skip_line_space`` crosses, read backwards."""
-    while at > 0 and text[at - 1] in " \t":
-        at -= 1
-    if text[at - 1:at] == "\n":
-        at -= 1
-        while at > 0 and text[at - 1] in " \t":
-            at -= 1
-    return at
 
 
 def scan_destination(text: str, at: int, *, nonempty: bool = False) -> tuple[int, int, int] | None:
@@ -522,51 +415,25 @@ def scan_destination(text: str, at: int, *, nonempty: bool = False) -> tuple[int
     like any other (§2.3 makes it U+FFFD), which lets a text with its directives masked as NULs be scanned.
     With *nonempty* a bare destination is not empty (a definition's is not; an inline link's may be)."""
     found = _scan_destination(text, at, nonempty)
-    return None if found is None else found[:3]
+    return found
 
 
-def _mdit_escapes(text: str, at: int, inline: bool) -> bool:
-    """True if the backslash at ``text[at]`` is an escape pair to markdown-it: before any character but a space,
-    and before a line break only inline (a definition's destination ends at its line)."""
-    return at + 1 < len(text) and text[at + 1] != " " and (inline or text[at + 1] != "\n")
-
-
-def _scan_destination(
-    text: str, at: int, nonempty: bool, reading: Reading = Reading.SPEC, inline: bool = False
-) -> tuple[int, int, int, bool] | None:
-    """``scan_destination``, as *reading* reads a destination (*inline*: of an inline link, not a definition), with
-    whether it is *lax*: read by pandoc only. pandoc ends a bare destination only at a space, a tab or an LF, so it
-    holds a control character or DEL that the specification (and markdown-it) end it at, and reads a backslash
-    before a line break in ``<…>`` as a pair that keeps the break. (A CR stays in it too, the wider reading, as
-    parsed text holds no lone CR.) markdown-it reads a backslash as a pair before any character but a space
-    (``_mdit_escapes``), so ``a\\<TAB>b`` is one destination, and ends a bare one at the backslash of ``a\\ b``."""
-    mdit = reading is Reading.MDIT
+def _scan_destination(text: str, at: int, nonempty: bool) -> tuple[int, int, int] | None:
+    """``scan_destination``: where the destination at ``text[at]`` begins and ends, and
+    the offset after it."""
     if text.startswith("<", at):
-        stop, lax = at + 1, False
+        stop = at + 1
         while stop < len(text) and text[stop] not in "<>\n":
-            if escapes(text, stop) or (mdit and text[stop] == "\\" and _mdit_escapes(text, stop, inline)):
-                stop += 2
-            elif reading is Reading.PANDOC and text.startswith("\\\n", stop):
-                stop, lax = stop + 2, True
-            else:
-                stop += 1
-        return (at + 1, stop, stop + 1, lax) if text.startswith(">", stop) else None
-    depth, end, lax = 0, at, False
+            stop += 2 if escapes(text, stop) else 1
+        return (at + 1, stop, stop + 1) if text.startswith(">", stop) else None
+    depth, end = 0, at
     while end < len(text):
         char = text[end]
         if escapes(text, end):
             end += 2
             continue
-        if mdit and char == "\\":
-            if _mdit_escapes(text, end, inline):
-                end += 2
-                continue
-            if text[end + 1:end + 2] == " ":
-                break
         if (char <= " " and char != "\0") or char == "\x7f":
-            if reading is not Reading.PANDOC or char in " \t\n":
-                break
-            lax = True
+            break
         if char == "(":
             depth += 1
             if depth > MAX_DESTINATION_PARENTHESES:
@@ -576,7 +443,7 @@ def _scan_destination(
                 break
             depth -= 1
         end += 1
-    return (at, end, end, lax) if not depth and (end > at or not nonempty) else None
+    return (at, end, end) if not depth and (end > at or not nonempty) else None
 
 
 def scan_title(text: str, at: int) -> int | None:
@@ -598,60 +465,19 @@ def scan_title(text: str, at: int) -> int | None:
     return None
 
 
-class InlineLink(NamedTuple):
-    """An inline link (``scan_inline_link``): its destination is ``text[start:stop]``, *after* is the offset after
-    its ``)``, and *strict* is whether the specification reads it too (always, unless pandoc alone reads it)."""
-
-    start: int
-    stop: int
-    after: int
-    strict: bool = True
-
-
-def scan_inline_link(text: str, opening: int, *, reading: Reading = Reading.SPEC) -> InlineLink | None:
-    """The inline link whose ``(`` is ``text[opening]`` (§6.3), or None when what follows is no inline link: its
-    destination (``scan_destination``, which may be empty), an optional title, told apart from the destination by the
-    space before it, and the ``)``, the parts separated by spaces, tabs and up to one line break
-    (``skip_line_space``), so ``<b>"t"`` is no link, and neither is an empty destination with a blank line after
-    it. As *reading* reads it: pandoc's (``_scan_destination``) also takes a title that follows the ``>`` of a
-    ``<…>`` directly, and the link is then ``strict`` only if it holds neither that nor a destination the
-    specification does not read, so that the specification's reading of it is told in the same pass. For the rule
-    that must cover what any renderer reads (``path-not-relative``), not for the model."""
-    at = skip_line_space(text, opening + 1)
-    found = _scan_destination(text, at, False, reading, True)
-    if found is None:
-        return None
-    start, stop, after, lax = found
-    gap = after if after == stop == start else skip_line_space(text, after)  # (an empty one has had its gap)
-    permissive = reading is Reading.PANDOC
-    if (gap > after or permissive) and text[gap:gap + 1] in ('"', "'", "("):
-        closing = scan_title(text, gap)
-        if closing is None:
-            return None
-        lax = lax or gap == after
-        gap = skip_line_space(text, closing)
-    return InlineLink(start, stop, gap + 1, not lax) if text.startswith(")", gap) else None
-
-
-def _read_definition(text: str, at: int, reading: Reading = Reading.SPEC) -> tuple[str, str, str, int] | None:
+def _read_definition(text: str, at: int) -> tuple[str, str, str, int] | None:
     """The link reference definition that opens at ``text[at]`` (§4.7), as
-    cmark reads it (as *reading* reads its destination): ``(label, target, title, end)``, *end* past its last
+    cmark reads it: ``(label, target, title, end)``, *end* past its last
     line's ending; None when it is none."""
     close = label_end(text, at)
     if close is None or text[close + 1:close + 2] != ":":
         return None
     label = text[at + 1:close].strip(" \t\n")
-    if not label or (reading is not Reading.SPEC and not label_key(label, reading)):
-        return None  # (a label of nothing but a reading's white space is blank to it: a no-break space to pandoc)
-    found = _scan_destination(text, skip_line_space(text, close + 2), True, reading)
+    found = _scan_destination(text, skip_line_space(text, close + 2), True) if label else None
     if found is None:
         return None
-    start, stop, after, _lax = found
+    start, stop, after = found
     target = text[start:stop]
-    if reading is Reading.MDIT and text[after:after + 1] == "\n" and len(target) - len(target.rstrip("\\")) & 1:
-        # markdown-it takes a backslash that ends a bare destination's line as a pair with the line break, and the
-        # definition ends there: the next line is no title.
-        return label, target, "", min(after + 1, len(text))
     # The title is told apart from the destination by the space before it, and
     # from the paragraph after it by ending its line: else it is dropped, and
     # the definition ends with the destination's line, if that ends there.
@@ -673,17 +499,13 @@ def split_link_definitions(lines: list[str]) -> tuple[list[LinkDefinitionSource]
     with, and how many lines they took: ``([(label, target, title, lines)],
     count)``. They are read from the closed paragraph, as CommonMark does,
     so a definition cannot interrupt a paragraph (``a`` then ``[x]: u`` is
-    one) and lazy lines are already part of it. A definition holding ``{{``
-    ends the run and stays paragraph text: its destination or title is not
-    final until the directive is filled in (#92). The destinations are read as the specification does, but within
-    ``definitions_read_as`` as the reading it names."""
+    one) and lazy lines are already part of it."""
     text = "\n".join(line.lstrip(" \t") for line in lines)
-    reading = link_definitions_reading()
     found: list[LinkDefinitionSource] = []
     at = taken = 0
     while text.startswith("[", at):
-        read = _read_definition(text, at, reading)
-        if read is None or "{{" in text[at:read[3]]:
+        read = _read_definition(text, at)
+        if read is None:
             break
         label, target, title, end = read
         # The lines it took: its line endings, and its last line if the text ends there. (Counted

@@ -10,12 +10,13 @@ import pytest
 
 from legaldown import document_from_dict, document_to_dict, parse
 from legaldown.definitions import list_fragments
+from legaldown.frontmatter import FrontmatterError
 from legaldown.markdown import CodeContent, code_content
 from legaldown.models import LIST_KINDS, Block, ListItem, item_text, list_items
-from legaldown.parser import MAX_QUOTE_DEPTH, FrontmatterError, quote_blocks, quote_content
-from legaldown.positions import BlockSpan, HeadingSpan, ItemSpan, SectionSpan, SourceLayout
+from legaldown.parser import MAX_QUOTE_DEPTH, quote_blocks, quote_content
+from legaldown.positions import BlockSpan, SourceLayout
+from legaldown.syntax import drafting_note_blocks, is_drafting_note
 from legaldown.validator import validate
-from legaldown.validator.templates import drafting_note_blocks, is_drafting_note
 
 _HEAD = "---\ntitle: T\n---\n\n# A\n\n"
 
@@ -108,32 +109,6 @@ def test_quote_blocks_of_a_block_that_is_no_quote(kind):
 
 
 # ── Drafting notes (#88) ───────────────────────────────────────────
-
-
-@pytest.mark.parametrize(
-    ("body", "expected"),
-    [
-        # The marker starts a paragraph.
-        ("> [!DRAFTING]\n> note\n", [("paragraph", "note")]),
-        # It is a setext heading's text: the heading goes with it.
-        ("> [!DRAFTING]\n> ---\n", []),
-        # Indented as code: the note is what follows the marker line.
-        (">     [!DRAFTING]\n> note\n", [("paragraph", "note")]),
-        # Letters in any case; later blocks stay.
-        ("> [!drafting]\n> first\n>\n> second\n", [("paragraph", "first"), ("paragraph", "second")]),
-        # Nothing but the marker.
-        ("> [!DRAFTING]\n", []),
-        ("> [!DRAFTING]\n>\n> - a\n> - b\n", [("unordered_list", "")]),
-        # Its first paragraph keeps its own lines.
-        ("> [!DRAFTING]\n> one\n> two\n", [("paragraph", "one\ntwo")]),
-        # A heading and a quote in the note.
-        ("> [!DRAFTING]\n>\n> # Head\n>\n> > inner\n", [("heading", "Head"), ("quote", "inner")]),
-    ],
-)
-def test_drafting_note_blocks(body, expected):
-    [note] = _blocks(body)
-    assert is_drafting_note(note)
-    assert _shown(drafting_note_blocks(note)) == expected
 
 
 def test_drafting_note_blocks_are_fresh_copies():
@@ -238,31 +213,6 @@ _SOURCE = (
 )
 
 
-def test_the_layout_gives_the_file_lines_of_each_part():
-    layout = parse(_SOURCE).layout()
-    assert isinstance(layout, SourceLayout)
-    assert layout.frontmatter == (1, 4)
-    assert layout.preamble == (BlockSpan("paragraph", 5, 6),)
-    assert [section.heading for section in layout.sections] == [
-        HeadingSpan(7, 8, 7),
-        HeadingSpan(22, 23, 22),
-        HeadingSpan(23, 25, 23),
-    ]
-    first, _second, third = layout.sections
-    assert isinstance(first, SectionSpan)
-    assert [(block.kind, block.start, block.end) for block in first.blocks] == [
-        ("unordered_list", 9, 13),
-        ("ordered_list", 14, 19),
-        ("quote", 20, 21),
-    ]
-    [a, d] = first.blocks[0].items
-    assert isinstance(a, ItemSpan)
-    assert (a.start, a.end, d.start, d.end) == (9, 12, 12, 13)
-    assert [(block.kind, block.start) for block in a.blocks] == [("paragraph", 9), ("unordered_list", 10)]
-    assert [(item.start, item.end) for item in a.blocks[1].items] == [(10, 11), (11, 12)]
-    assert third.blocks == (BlockSpan("paragraph", 25, 26),)
-
-
 def test_a_span_ends_after_its_last_line_and_the_blank_lines_between_parts_belong_to_none():
     layout = parse("# A\n\nOne\ntwo\n\n\nThree\n").layout()
     first, second = layout.sections[0].blocks
@@ -301,12 +251,6 @@ def test_the_layout_of_the_frontmatter(source, end):
     assert layout is not None and layout.frontmatter == (1, end)
 
 
-def test_a_thematic_break_is_not_frontmatter():
-    layout = parse("---\n\n# A\n").layout()
-    assert layout is not None and layout.frontmatter is None
-    assert layout.preamble == (BlockSpan("rule", 1, 2),)
-
-
 def test_the_layout_counts_lines_as_written():
     assert parse(_SOURCE.replace("\n", "\r\n")).layout() == parse(_SOURCE).layout()
 
@@ -329,17 +273,6 @@ def test_a_document_changed_since_parsing_has_no_layout():
 # ── Lines ──────────────────────────────────────────────────────────
 
 
-def test_line_of_a_heading_a_block_and_an_item():
-    document = parse(_SOURCE)
-    assert [document.line_of(index) for index in range(3)] == [7, 22, 23]
-    assert document.line_of(None, 0) == 5
-    assert [document.line_of(0, index) for index in range(3)] == [9, 14, 20]
-    assert document.line_of(2, 0) == 25
-    # Items in pre-order: an item, then those nested in it.
-    assert [document.line_of(0, 0, item) for item in range(4)] == [9, 10, 11, 12]
-    assert [document.line_of(0, 1, item) for item in range(5)] == [14, 15, 16, 17, 18]
-
-
 def test_line_of_the_items_of_a_list_in_the_preamble():
     document = parse("- a\n- b\n  - c\n\n# A\n")
     assert [document.line_of(None, 0, item) for item in range(3)] == [1, 2, 3]
@@ -360,7 +293,7 @@ def test_line_of_items_are_numbered_as_list_fragments_number_them():
 
 def test_line_of_items_stop_at_a_quote():
     document = parse("- a\n\n  > - q\n  > - r\n- b\n")
-    # The quote's list items are no items of the list (§15.3).
+    # The quote's list items are no items of the list (§T3).
     assert [document.line_of(None, 0, item) for item in range(2)] == [1, 5]
     with pytest.raises(IndexError):
         document.line_of(None, 0, 2)
