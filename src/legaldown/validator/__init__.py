@@ -1,68 +1,30 @@
-"""legaldown.validator — Document validation and structural analysis.
-
-``validate``, ``is_template`` and the result types, which ``legaldown``
-exports too; and the condition, value and identifier rules and constants
-the checks use, whose home for tools is ``legaldown.grammar`` (the same
-objects). Part of the supported API, like ``legaldown``; its submodules are
-internal.
-"""
+"""Validation of LegalDown documents (§16, §T10)."""
 from __future__ import annotations
 
-from .conditions import ALWAYS, Condition, Presence, condition_problem, exclusive, parse_condition
-from .core import is_template, validate
-from .helpers import (
-    format_section_number,
-    is_positive_numeric,
-    is_valid_iso_date,
-    is_valid_money_amount,
-    is_valid_numeric,
-    slugify_identifier,
+from ..specification import SPEC_VERSION
+from .core import FragmentKind, is_template, validate
+from .result import (
+    Blank,
+    Diagnostic,
+    DocumentIndex,
+    InlineValues,
+    PlacedMarker,
+    SectionIndexEntry,
+    ValidationResult,
 )
-from .patterns import (
-    IDENTIFIER_RE,
-    ISO_639_1_CODES,
-    KNOWN_CURRENCIES,
-    RESERVED_VALUE_TYPES,
-    VALID_DOC_TYPES,
-    VALID_DURATION_UNITS,
-    VALID_PLACEHOLDER_TYPES,
-)
-from .result import Blank, Diagnostic, DocumentIndex, InlineValues, PlacedMarker, SectionIndexEntry, ValidationResult
-from .templates import is_drafting_note
+from .rules import RULES
 
 __all__ = [
-    # Core
-    "validate",
-    "is_template",
-    "is_drafting_note",
-    # Result types
-    "ValidationResult",
-    "DocumentIndex",
-    "InlineValues",
-    "SectionIndexEntry",
+    "RULES",
+    "SPEC_VERSION",
     "Blank",
     "Diagnostic",
+    "DocumentIndex",
+    "FragmentKind",
+    "InlineValues",
     "PlacedMarker",
-    # Conditions (§15.3, §15.4): a condition's presence, a set of them
-    "parse_condition",
-    "Condition",
-    "condition_problem",
-    "exclusive",
-    "Presence",
-    "ALWAYS",
-    # Helpers
-    "slugify_identifier",
-    "format_section_number",
-    "is_valid_iso_date",
-    "is_valid_numeric",
-    "is_valid_money_amount",
-    "is_positive_numeric",
-    # Patterns & constants
-    "IDENTIFIER_RE",
-    "RESERVED_VALUE_TYPES",
-    "VALID_DOC_TYPES",
-    "VALID_DURATION_UNITS",
-    "VALID_PLACEHOLDER_TYPES",
-    "KNOWN_CURRENCIES",
-    "ISO_639_1_CODES",
+    "SectionIndexEntry",
+    "ValidationResult",
+    "is_template",
+    "validate",
 ]

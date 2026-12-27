@@ -8,36 +8,32 @@ the directive does not define, parameters in an unconventional order, or a
 quoted value (§11.3) never hide the directive from the checks that apply to
 it.
 
-This module is the single source of truth for directive syntax. It is reused
-by the parser, serializer, definition collection, and validator.
+This module is the single source of truth for directive syntax; ``inline``
+reads the text around directives (§11.4). It is reused by the parser,
+serializer, validator, and assembly.
 """
 from __future__ import annotations
 
 import re
-from bisect import bisect_left
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from .markdown import FENCE_OPEN_RE, comment_closers, comment_end, fence_end, find_all
-
-# Named parameters each directive defines (§6, §7, §10, §12, §15.5). ``note`` is
-# defined for every field spec (§10.1). Placeholder ``currency`` and ``unit``
-# are type-specific: they are defined only when the effective type is
-# ``money`` or ``duration`` (§10.7, §13.5 rule 7), which the validator checks.
+# Named parameters each directive defines (§6, §7, §10, §12, §T5). Placeholder
+# ``currency`` and ``unit`` are type-specific: they are defined only when the
+# effective type is ``money`` or ``duration`` (§10.7).
 DIRECTIVE_PARAMS: dict[str, frozenset[str]] = {
     "ref": frozenset(),
     "def": frozenset(),
     "term": frozenset({"label"}),
-    "date": frozenset({"note"}),
-    "money": frozenset({"currency", "note"}),
-    "duration": frozenset({"unit", "note"}),
-    "party": frozenset({"label", "note"}),
-    "side": frozenset({"label", "note"}),
-    "field": frozenset({"type", "note"}),
-    "placeholder": frozenset({"type", "currency", "unit", "note"}),
+    "date": frozenset(),
+    "money": frozenset(),
+    "party": frozenset({"label"}),
+    "duration": frozenset(),
+    "text": frozenset(),
+    "placeholder": frozenset({"type", "currency", "unit"}),
     "include": frozenset(),
     "attach": frozenset({"label"}),
-    # Its parameters are the answers of the question it names (§15.5), so
+    # Its parameters are the answers of the question it names (§T5), so
     # the document, not this vocabulary, defines them.
     "choose": frozenset(),
 }
@@ -64,51 +60,9 @@ CURLY_DOUBLE_QUOTES = "“”„«»"
 KNOWN_DIRECTIVES: frozenset[str] = frozenset(DIRECTIVE_PARAMS)
 
 # §11.4 opener commitment: ``{{`` immediately followed by a name and ``:``.
-_OPENER_RE = re.compile(r"\{\{([a-z]+):")
+OPENER_RE = re.compile(r"\{\{([a-z]+):")
 _PARAM_NAME_RE = re.compile(r"[a-z][a-z0-9-]*=")
 _WS = " \t"
-
-# §11.4: directives and anchor markers are not recognized inside fenced code
-# blocks, HTML comments, or inline code spans. Inline, the construct that
-# opens first wins (CommonMark): a directive, a comment, or a code span.
-_INLINE_START_RE = re.compile(r"\{\{|<!--|`+")
-_BACKTICKS_RE = re.compile(r"`+")
-
-
-_NOT_LINE_BREAK_RE = re.compile(r"[^\n]")
-
-
-def _blank_spans(text: str, spans: list[tuple[str, int, int]]) -> str:
-    """*text* with each of the ordered, disjoint *spans* (``Lexed.literals``)
-    blanked, line breaks kept: one pass, however many there are."""
-    kept: list[str] = []
-    pos = 0
-    for _kind, start, end in spans:
-        kept.append(text[pos:start])
-        kept.append(_NOT_LINE_BREAK_RE.sub(" ", text[start:end]))
-        pos = end
-    kept.append(text[pos:])
-    return "".join(kept)
-
-
-def blank_fenced_code(text: str) -> str:
-    """*text* — text holding blocks, such as a code block's or a block
-    quote's — with its fenced code blocks blanked, line breaks kept. Not a
-    paragraph's: a fence cannot interrupt one, so a line of it that opens
-    like one (read without its indentation, or lazy) is text."""
-    if "\n" not in text:
-        return text
-    lines = text.split("\n")
-    index = 0
-    while index < len(lines):
-        opening = FENCE_OPEN_RE.match(lines[index])
-        if opening is None:
-            index += 1
-            continue
-        end = fence_end(lines, index, opening.group("fence"))
-        lines[index:end] = [" " * len(line) for line in lines[index:end]]
-        index = end
-    return "\n".join(lines)
 
 
 @dataclass(slots=True)
@@ -117,26 +71,22 @@ class Directive:
 
     Values are decoded: quoting and escapes are removed and unquoted values
     trimmed (§11.3). ``positional`` is ``None`` when there is no positional
-    value. A repeated parameter keeps its first value in ``params`` and is
-    listed in ``duplicates``. ``unquoted`` lists each argument written without
+    value. ``unquoted`` lists each argument written without
     quotes, as ``(parameter, value)`` with ``""`` for the positional value,
-    in source order, repeats included. ``malformed`` describes the §11.2 violation, or
+    in source order. ``malformed`` describes the violation (§11.4), or
     is empty for a well-formed directive; a malformed directive carries no
-    arguments, and runs through the first ``}}`` on its line or up to the next
-    directive opener (§11.4 opener commitment), whichever comes first.
+    arguments. One that is complete ends at its ``}}``; any other extends to the
+    end of its line, but not over a marker that ends the text.
 
     ``positional_span`` and ``param_spans`` say where the values are: the
     offsets ``(start, end)`` in the lexed text of each value as written, quotes
-    included, so ``text[start:end]`` is what to replace to change the value (a
-    parameter written without a value, ``label=``, has an empty span where its
-    value would go). ``param_spans`` has the first occurrence of a repeated
-    parameter, as ``params`` has its value. A malformed directive has none.
+    included, so ``text[start:end]`` is what to replace to change the value. A
+    malformed directive has none.
     """
 
     name: str
     positional: str | None
     params: dict[str, str]
-    duplicates: tuple[str, ...]
     malformed: str
     start: int
     end: int
@@ -155,11 +105,11 @@ class Directive:
 
         A type-specific parameter is defined only for its type: the
         *effective_type* when the caller knows it (a placeholder's type can
-        come from its declared question, §15.2), else the ``type`` written in
+        come from its declared question, §T2), else the ``type`` written in
         the directive, defaulting to ``text``. Empty for a directive name
         outside the vocabulary, which is reported as an unknown directive
         instead, and for ``{{choose:}}``, whose parameters are the answers
-        to its question (§15.5).
+        to its question (§T5).
         """
         if self.name not in DIRECTIVE_PARAMS or self.name in _DOCUMENT_DEFINED_PARAMS:
             return []
@@ -173,130 +123,92 @@ class Directive:
         return required_type is None or directive_type == required_type
 
 
-def mask_directives(text: str, directives: list[Directive]) -> str:
-    """*text* with each of *directives* made opaque: the same length, filled
-    with a character that is neither spacing, a quotation mark, nor
-    Markdown punctuation, so a scan of the text around them cannot mistake
-    their contents (a quoted value, a space) for the surrounding text's."""
-    chars = list(text)
-    for directive in directives:
-        chars[directive.start:directive.end] = "\x00" * (directive.end - directive.start)
-    return "".join(chars)
-
-
 class _Malformed(Exception):
-    pass
+    """A directive that is malformed; *end* is where a complete one ends."""
+
+    def __init__(self, reason: str, end: int | None = None) -> None:
+        super().__init__(reason)
+        self.end = end
 
 
 _UNCLOSED = "not closed with '}}' on the same line"
 
 
-def _skip_ws(text: str, pos: int) -> int:
-    while pos < len(text) and text[pos] in _WS:
+def _skip_ws(text: str, pos: int, limit: int) -> int:
+    while pos < limit and text[pos] in _WS:
         pos += 1
     return pos
 
 
-def _lex_value(text: str, pos: int) -> tuple[str, tuple[int, int], int]:
-    """Lex one value at *pos*; return it decoded, where it is written (quotes
-    included), and the offset of the ``,`` or ``}}`` that terminates it."""
-    pos = _skip_ws(text, pos)
-    if text.startswith('"', pos):
-        chars: list[str] = []
-        opening = pos
-        pos += 1
-        while True:
-            if pos >= len(text) or text[pos] == "\n":
-                raise _Malformed("unterminated quoted value")
-            if text[pos] == "\\" and text[pos + 1:pos + 2] in ('"', "\\"):
-                chars.append(text[pos + 1])
-                pos += 2
-            elif text[pos] == '"':
-                break
-            else:
-                chars.append(text[pos])
-                pos += 1
-        closing = pos + 1
-        pos = _skip_ws(text, closing)
-        if not text.startswith((",", "}}"), pos):
-            if pos >= len(text) or text[pos] == "\n":
-                raise _Malformed(_UNCLOSED)
-            raise _Malformed("text after a quoted value")
-        return "".join(chars), (opening, closing), pos
-    start = pos
-    while not text.startswith((",", "}}"), pos):
-        if pos >= len(text) or text[pos] == "\n":
-            raise _Malformed(_UNCLOSED)
-        if _opens_directive(text, pos):
-            # §11.4 opener commitment: the next directive begins here, so
-            # this one was never closed.
-            raise _Malformed("not closed before the next directive")
-        pos += 1
-    value = text[start:pos].strip(_WS)
-    if not value:
-        # An argument must have content; ``label=`` names its parameter, so
-        # only a bare empty argument (a stray comma) gets here.
-        raise _Malformed("empty argument")
-    return value, (start, start + len(value)), pos
+_QUOTED_RE = re.compile(r'"((?:[^"\\\n]|\\.)*+)"')
+_UNQUOTED_RE = re.compile(r"(?:[^,\n}]|\}(?!\}))*+")
 
 
-def _lex_named_value(text: str, pos: int) -> tuple[str, tuple[int, int], int]:
-    """Lex a named parameter's value, which may be empty (``label=``)."""
-    end = _skip_ws(text, pos)
-    if text.startswith((",", "}}"), end):
-        return "", (end, end), end
-    return _lex_value(text, pos)
+def _lex_value(text: str, pos: int, limit: int) -> tuple[str, tuple[int, int], int, bool]:
+    """Lex one value at *pos*: decoded, where it is written (quotes included),
+    the offset of the ``,`` or ``}}`` that ends it, and whether it is quoted."""
+    pos = _skip_ws(text, pos, limit)
+    if text.startswith('"', pos, limit):
+        quoted = _QUOTED_RE.match(text, pos, limit)
+        if quoted is None:
+            raise _Malformed("unterminated quoted value")
+        end = _skip_ws(text, quoted.end(), limit)
+        if not text.startswith((",", "}}"), end, limit):
+            raise _Malformed(_UNCLOSED if end >= limit else "text after a quoted value")
+        return re.sub(r'\\(["\\])', r"\1", quoted[1]), quoted.span(), end, True
+    end = _UNQUOTED_RE.match(text, pos, limit).end()  # type: ignore[union-attr]
+    if not text.startswith((",", "}}"), end, limit):
+        raise _Malformed(_UNCLOSED)
+    value = text[pos:end].strip(_WS)
+    return value, (pos, pos + len(value)), end, False
 
 
-def _lex_arguments(
-    text: str, pos: int
-) -> tuple[
-    str | None, tuple[int, int] | None, dict[str, str], dict[str, tuple[int, int]],
-    list[str], list[tuple[str, str]], int,
-]:
-    """Lex the arguments after a directive opener.
-
-    Returns ``(positional, positional_span, params, param_spans, duplicates,
-    unquoted, end)``, where *unquoted* is ``Directive.unquoted`` and *end* is
-    the offset just past the closing ``}}``.
-    """
-    positional: str | None = None
-    positional_span: tuple[int, int] | None = None
-    params: dict[str, str] = {}
-    param_spans: dict[str, tuple[int, int]] = {}
-    duplicates: list[str] = []
+def lex_directive(text: str, start: int, limit: int) -> Directive:
+    """The directive whose opener (``{{name:``) is at *start* of *text*, which
+    may extend to *limit*, the end of its line (or a marker before it)."""
+    opener = OPENER_RE.match(text, start)
+    assert opener is not None
+    directive = Directive(opener.group(1), None, {}, "", start, limit, "")
     unquoted: list[tuple[str, str]] = []
-    pos = _skip_ws(text, pos)
-    if text.startswith("}}", pos):
-        return positional, positional_span, params, param_spans, duplicates, unquoted, pos + 2
-    while True:
-        pos = _skip_ws(text, pos)
-        named = _PARAM_NAME_RE.match(text, pos)
-        if named:
-            param = named.group(0)[:-1]
-            # Quoting is syntax, lost on decoding (§11.3): note it first.
-            quoted = text.startswith('"', _skip_ws(text, named.end()))
-            value, span, pos = _lex_named_value(text, named.end())
-            if param in params:
-                duplicates.append(param)
+    problem = ""  # of a directive that is complete (§11.4)
+    pos = _skip_ws(text, opener.end(), limit)
+    try:
+        while not text.startswith("}}", pos, limit):
+            named = _PARAM_NAME_RE.match(text, pos, limit)
+            param = named.group(0)[:-1] if named else ""
+            value, span, pos, quoted = _lex_value(text, named.end() if named else pos, limit)
+            if not value and not quoted:
+                if not named:
+                    raise _Malformed("empty argument")
+                problem = problem or f"parameter '{param}' has no value; an empty one is written {param}=\"\""
+            if value and not quoted:
+                unquoted.append((param, value))
+            if named:
+                if param in directive.params:
+                    problem = problem or f"parameter '{param}' is given more than once"
+                directive.params.setdefault(param, value)
+                directive.param_spans.setdefault(param, span)
+            elif directive.params:
+                problem = problem or "a value after a named parameter; a value that holds a comma needs quotes"
+            elif directive.positional is not None:
+                problem = problem or "more than one value; a value that holds a comma needs quotes"
             else:
-                params[param] = value
-                param_spans[param] = span
-        else:
-            param = ""
-            quoted = text.startswith('"', pos)
-            value, span, pos = _lex_value(text, pos)
-            if positional is not None:
-                raise _Malformed("more than one positional value")
-            if params:
-                raise _Malformed("positional value after a named parameter")
-            positional = value
-            positional_span = span
-        if value and not quoted:
-            unquoted.append((param, value))
-        if text.startswith("}}", pos):
-            return positional, positional_span, params, param_spans, duplicates, unquoted, pos + 2
-        pos += 1  # past the comma
+                directive.positional, directive.positional_span = value, span
+            if text.startswith("}}", pos, limit):
+                break
+            pos = _skip_ws(text, pos + 1, limit)  # past the comma
+            if text.startswith("}}", pos, limit):
+                raise _Malformed("empty argument")
+        directive.end = pos + 2
+        if problem:
+            raise _Malformed(problem, pos + 2)
+    except _Malformed as exc:
+        end = limit if exc.end is None else exc.end
+        source = text[start:end].rstrip()
+        return Directive(opener.group(1), None, {}, str(exc), start, end, source)
+    directive.source = text[start:directive.end]
+    directive.unquoted = tuple(unquoted)
+    return directive
 
 
 def is_escaped(text: str, pos: int) -> bool:
@@ -308,180 +220,13 @@ def is_escaped(text: str, pos: int) -> bool:
     return backslashes % 2 == 1
 
 
-def _opens_directive(text: str, pos: int) -> bool:
-    """True if an unescaped directive opener (§11.4) starts at *pos*."""
-    return bool(_OPENER_RE.match(text, pos)) and not is_escaped(text, pos)
-
-
-class _Landmarks:
-    """Where the line ends and the ``}}`` are in a text, found once. A text
-    of many malformed directives on one line would otherwise search to the end
-    of the line for each (#94)."""
-
-    def __init__(self, text: str) -> None:
-        self._text = text
-        self._offsets: tuple[list[int], list[int]] | None = None  # found on first use
-
-    def _found(self) -> tuple[list[int], list[int]]:
-        """The offsets of the line breaks, and of each ``}}``, overlapping
-        ones too."""
-        if self._offsets is None:
-            self._offsets = (find_all(self._text, "\n"), find_all(self._text, "}}", overlapping=True))
-        return self._offsets
-
-    def line_end(self, start: int) -> int:
-        """The offset of the first line break from *start* on, or the text's end."""
-        line_ends, _closers = self._found()
-        at = bisect_left(line_ends, start)
-        return line_ends[at] if at < len(line_ends) else len(self._text)
-
-    def close(self, body: int, line_end: int) -> int:
-        """``text.find("}}", body, line_end)``."""
-        _line_ends, closers = self._found()
-        at = bisect_left(closers, body)
-        return closers[at] if at < len(closers) and closers[at] + 2 <= line_end else -1
-
-
-def _malformed_end(text: str, start: int, body: int, landmarks: _Landmarks) -> int:
-    """End of a malformed directive opened at *start*, whose arguments begin
-    at *body*: through the first ``}}`` on its line, but never past the next
-    directive opener, which begins a directive of its own (§11.4)."""
-    line_end = landmarks.line_end(start)
-    close = landmarks.close(body, line_end)
-    end = close + 2 if close >= 0 else line_end
-    return next((pos for pos in range(body, end) if _opens_directive(text, pos)), end)
-
-
-@dataclass(slots=True)
-class Lexed:
-    """What the lexer found in a piece of text.
-
-    ``view`` has the same offsets as the text, with comments and code spans
-    blanked. Callers that look around directives (the defined
-    term before a ``{{def:}}``, anchor markers) use it so they agree with the
-    lexer about what is literal. ``literals`` lists those regions, in order, as
-    ``(kind, start, end)``: *kind* is ``"comment"`` or ``"code"`` (a code
-    span), and ``view[start:end]`` is what was blanked of ``text[start:end]``.
-    """
-
-    directives: list[Directive]
-    stray_braces: list[int]  # offsets of each ``{{`` that opens no directive
-    view: str
-    literals: list[tuple[str, int, int]] = field(default_factory=list)
-
-
-def lex(text: str) -> Lexed:
-    """Lex *text* for directives, outside literal regions (§11.4).
-
-    *text* is inline text, such as a paragraph's: fenced code is not looked
-    for. Text that can hold it (a code block's, a block quote's) has it
-    blanked first, as block structure precedes inline structure
-    (``block_fragments`` gives such text so). It is
-    read once, left to right, taking whichever
-    of a directive, a comment, or a code span opens first. A directive is
-    lexed from the source as written and consumes its own text, so a quoted
-    value may hold backticks or ``<!--`` without opening anything. Any other
-    unescaped ``{{`` is literal text that is usually a typo (a stray brace).
-    """
-    source = text or ""
-    directives: list[Directive] = []
-    stray_braces: list[int] = []
-    literals: list[tuple[str, int, int]] = []
-    pos = 0
-    # Everything is sought in the source as written, and the blanked view is
-    # built once at the end (#94): blanking a span changes only text before
-    # ``pos``, which no search looks at, and a backslash run that ends at
-    # ``pos`` is cut short by the span's last character (a ``>`` or a
-    # backtick), so ``is_escaped`` reads the same.
-    closers: list[int] | None = None  # where a comment can close, at the first opener
-    backtick_runs: dict[int, list[int]] | None = None  # run length -> starts, at the first run
-    landmarks = _Landmarks(source)
-    while token := _INLINE_START_RE.search(source, pos):
-        start = token.start()
-        if is_escaped(source, start):
-            pos = start + 1
-            continue
-        if token.group(0) == "<!--":
-            if closers is None:
-                closers = comment_closers(source)
-            end = comment_end(source, start, closers)
-            if end is None:
-                pos = start + 4  # an unclosed comment is literal text
-            else:
-                literals.append(("comment", start, end))
-                pos = end
-            continue
-        if token.group(0).startswith("`"):
-            ticks = len(token.group(0))
-            if backtick_runs is None:
-                backtick_runs = {}
-                for run in _BACKTICKS_RE.finditer(source):
-                    backtick_runs.setdefault(len(run.group(0)), []).append(run.start())
-            # The first run of as many backticks as the opening one, after it.
-            # (The opening one may be the end of a longer run that an escape,
-            # a comment, or a directive cut short: its length may be no one's.)
-            starts = backtick_runs.get(ticks, [])
-            at = bisect_left(starts, token.end())
-            if at == len(starts):
-                pos = token.end()  # an unmatched backtick run is literal text
-            else:
-                end = starts[at] + ticks
-                literals.append(("code", start, end))
-                pos = end
-            continue
-        opener = _OPENER_RE.match(source, start)
-        if opener is None:
-            stray_braces.append(start)
-            pos = start + 1
-            continue
-        directive = _lex_directive(text, start, opener, landmarks)
-        directives.append(directive)
-        pos = directive.end
-    return Lexed(directives, stray_braces, _blank_spans(source, literals), literals)
-
-
-def _lex_directive(text: str, start: int, opener: re.Match[str], landmarks: _Landmarks) -> Directive:
-    """Lex the directive whose opener (``{{name:``) is *opener*. *landmarks*
-    are the text's."""
-    try:
-        positional, positional_span, params, param_spans, duplicates, unquoted, end = _lex_arguments(
-            text, opener.end()
-        )
-    except _Malformed as exc:
-        end = _malformed_end(text, start, opener.end(), landmarks)
-        return Directive(
-            name=opener.group(1),
-            positional=None,
-            params={},
-            duplicates=(),
-            malformed=str(exc),
-            start=start,
-            end=end,
-            source=text[start:end].rstrip(_WS),
-        )
-    return Directive(
-        name=opener.group(1),
-        positional=positional,
-        params=params,
-        duplicates=tuple(duplicates),
-        malformed="",
-        start=start,
-        end=end,
-        source=text[start:end],
-        unquoted=tuple(unquoted),
-        positional_span=positional_span,
-        param_spans=param_spans,
-    )
-
-
 def iter_directives(text: str) -> Iterator[Directive]:
-    """Yield every directive in *text* in order, well-formed or malformed.
+    """Yield every directive in *text*, the text of one paragraph or table
+    cell, in order, well-formed or malformed: where §11.4 recognizes them, so
+    not in a code span, a comment or a link's address."""
+    from .inline import scan  # inline builds on this module
 
-    Openers inside code spans, code blocks, and comments are literal (§11.4)
-    and skipped. Once a directive opens, its arguments are lexed from the
-    source as written, so a quoted value may contain backticks.
-    """
-    return iter(lex(text).directives)
+    return iter(scan(text).directives)
 
 
 def format_value(value: str, *, positional: bool = False) -> str:
@@ -494,7 +239,7 @@ def format_value(value: str, *, positional: bool = False) -> str:
     if "\n" in value or "\r" in value:
         raise ValueError(f"A directive value cannot contain a line break (§11.3): {value!r}")
     needs_quotes = (
-        (positional and not value)
+        not value
         or "{{" in value
         or "," in value
         or "}" in value

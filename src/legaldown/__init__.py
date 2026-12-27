@@ -1,9 +1,9 @@
 """legaldown — Reference implementation of the LegalDown document format.
 
-Parse, serialize, and validate LegalDown documents, and assemble templates
-(§15.7). Every diagnostic carries the specification's stable rule id (§16.1),
-so tooling can filter, suppress, or escalate individual checks. Only
-external dependency: PyYAML.
+Parse, serialize, and validate LegalDown documents, and assemble templates.
+Every diagnostic carries the specification's stable rule id (§16.1), so
+tooling can filter, suppress, or escalate individual checks. Only external
+dependency: PyYAML.
 
 ``legaldown`` is the workflow and the document model; tools that read
 LegalDown source the way the validator does use ``legaldown.syntax`` and
@@ -22,12 +22,16 @@ Quick start::
 """
 from __future__ import annotations
 
-# The category legaldown's deprecation warnings are raised with (none are, in 0.6.1)
+# The category legaldown's deprecation warnings are raised with (none are, at present)
 from ._deprecation import LegaldownDeprecationWarning
 
-# Assembly (§15.7): a named capability (§17.6)
-from .assembly import AssemblyError, AssemblyResult, Question
+# Templates and their assembly (LegalDown Templates)
+from .answers import Answers, AnswersError, Question, load_answers, parse_answers
+from .assembly import AssemblyResult
 from .files import LoadFile, file_loader
+
+# Parser & serializer
+from .frontmatter import FrontmatterError
 
 # Compatibility: the ``grammar`` and ``syntax`` names imported here, and the
 # dict factories with ``BLOCK_DEFAULTS``, left ``__all__`` in 0.4.0 but still
@@ -42,14 +46,12 @@ from .models import (  # noqa: F401 -- BLOCK_DEFAULTS and the *_from_dict factor
     Amends,
     Attachment,
     Block,
-    CustomField,
     Document,
     ListItem,
     Metadata,
     Party,
     Representative,
     Section,
-    Side,
     block_from_dict,
     document_from_dict,
     document_to_dict,
@@ -57,11 +59,8 @@ from .models import (  # noqa: F401 -- BLOCK_DEFAULTS and the *_from_dict factor
     metadata_from_dict,
     party_from_dict,
     section_from_dict,
-    side_from_dict,
 )
-
-# Parser & serializer
-from .parser import FrontmatterError, load, parse
+from .parser import load, parse
 from .serializer import save, serialize
 
 # The LegalDown specification version this implementation targets.
@@ -71,7 +70,6 @@ from .syntax import (  # noqa: F401 -- kept for compatibility
     DefinitionRef,
     Directive,
     Fragment,
-    Lexed,
     ListFragment,
     block_fragments,
     collect_definitions,
@@ -83,13 +81,12 @@ from .syntax import (  # noqa: F401 -- kept for compatibility
     is_escaped,
     item_text,
     iter_directives,
-    lex,
     list_fragments,
     list_items,
     render_block,
     render_item,
 )
-from .template import AnswersError, Form, Template, load_answers, load_template, parse_template
+from .template import Form, Template, load_template, parse_template
 
 # Validator
 from .validator import (
@@ -104,24 +101,16 @@ from .validator import (
     validate,
 )
 
-__version__ = "0.6.1"
+__version__ = "0.7.0"
 
-#: Conformance level per specification §17. "core" — parse and validate a
-#: single document. Rendering and Full (multi-file: includes, attachments,
-#: bilingual sets) are not claimed. Exact rule coverage:
-#: https://github.com/ForLegalAI/legaldown-validator/blob/main/CONFORMANCE.md
-CONFORMANCE_LEVEL = "core"
-
-#: Named capabilities claimed besides the level (§17.6): template assembly,
-#: for single-file templates; a caller-supplied ``resolve`` also lets it
-#: read include fragments and LegalDown attachment files.
-CAPABILITIES: frozenset[str] = frozenset({"assembly"})
+#: What this implementation claims (§17.1), and for which files. Rendering is not among it. Which
+#: files it reads: https://github.com/ForLegalAI/legaldown-validator/blob/main/CONFORMANCE.md
+CAPABILITIES: dict[str, str] = {"validate": "all files", "assemble": "all files"}
 
 __all__ = [
     # Package metadata
     "__version__",
     "SPEC_VERSION",
-    "CONFORMANCE_LEVEL",
     "CAPABILITIES",
     # Core workflow
     "load",
@@ -130,15 +119,16 @@ __all__ = [
     "save",
     "serialize",
     "validate",
-    # Assembly (§15.7, §17.6)
+    # Templates (§T1 to §T10)
     "load_template",
     "parse_template",
     "load_answers",
+    "parse_answers",
+    "Answers",
     "AnswersError",
     "Template",
     "Form",
     "AssemblyResult",
-    "AssemblyError",
     "Question",
     "LoadFile",
     "file_loader",
@@ -150,7 +140,7 @@ __all__ = [
     "Blank",
     "Diagnostic",
     "PlacedMarker",
-    # What validate decides, on its own (§15.1)
+    # What validate decides, on its own (§15)
     "is_template",
     # Document model
     "Document",
@@ -158,13 +148,11 @@ __all__ = [
     "Section",
     "Block",
     "ListItem",
-    "Side",
     "Party",
     "Representative",
-    "CustomField",
     "Amends",
     "Attachment",
-    # The category of the deprecation warnings legaldown raises (none in 0.6.1), kept so that a
+    # The category of the deprecation warnings legaldown raises (none at present), kept so that a
     # ``warnings`` filter naming it keeps working
     "LegaldownDeprecationWarning",
 ]

@@ -165,7 +165,7 @@ def _read(source: str) -> list:
         ),
         pytest.param(
             "- > 0.   -  \t<v>\nz\tz\n  ===\n",
-            [("un", [[("q", [("or", [[("un", [[C]])]])])]])],
+            [("un", [[("q", [("or", [[("un", [[C]])]])])]]), P, ("rule",)],
             id="code-in-a-quote-is-no-paragraph-to-continue",
         ),
         pytest.param(

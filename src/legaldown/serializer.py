@@ -14,6 +14,7 @@ import yaml
 
 from .directives import format_value
 from .files import write_atomically
+from .frontmatter import NO_LINE_ENDS
 from .markdown import (
     FENCE_OPEN_RE,
     LinkDefinitionSource,
@@ -30,127 +31,92 @@ from .markdown import (
 )
 from .markers import Marker, format_marker
 from .models import (
-    PARTY_KEYS,
-    Amends,
     Block,
     Document,
     ListItem,
     Metadata,
     Party,
-    Side,
     _check_frontmatter_read,
     heading_level,
     heading_text,
     list_items,
     metadata_from_dict,
 )
-from .parser import ATX_HEADING_RE, HEADING_RE, LIST_ITEM_RE, RULE_RE, _expand_prefix, _paragraph_end, _parse_table
+from .parser import (
+    ATX_HEADING_RE,
+    LIST_ITEM_RE,
+    RULE_RE,
+    _expand_prefix,
+    _paragraph_end,
+    _parse_table,
+    _read_quote,
+    is_drafting_note,
+)
 
 # ── Internal helpers ──────────────────────────────────────────────
 
-def _metadata_to_frontmatter(metadata: Metadata) -> dict[str, Any]:
-    payload: dict[str, Any] = {}
-    if metadata.legaldown:
-        payload["legaldown"] = metadata.legaldown
-    payload["title"] = metadata.title
-    if metadata.subtitle:
-        payload["subtitle"] = metadata.subtitle
-    if metadata.version:
-        payload["version"] = metadata.version
-    if metadata.document_type and metadata.document_type != "contract":
-        payload["document_type"] = metadata.document_type
-    if metadata.effective_date:
-        payload["effective_date"] = metadata.effective_date
-    if metadata.field_types:
-        payload["field_types"] = metadata.field_types
-    if metadata.amends:
-        amends_obj: dict[str, Any] = {"title": metadata.amends.title}
-        if metadata.amends.file:
-            amends_obj["file"] = metadata.amends.file
-        payload["amends"] = amends_obj
+def _filled(pairs: dict[str, str]) -> dict[str, Any]:
+    return {key: value for key, value in pairs.items() if value}
 
-    if metadata.sides:
-        # Every side and party the model holds, as far as it is filled in:
-        # one declared but not yet complete stays, where the validator
-        # reports what it lacks (parties-minimum, representative-name-empty)
-        # rather than what its absence would cause.
-        payload["sides"] = [_side(side) for side in metadata.sides]
-    if metadata.governing_law:
-        payload["governing_law"] = metadata.governing_law
-    if metadata.language:
-        payload["language"] = metadata.language
+
+def _metadata_to_frontmatter(metadata: Metadata) -> dict[str, Any]:
+    """The frontmatter map of *metadata* (§3), its other fields (§3.7) last. A
+    required field is written when it is empty too, unless a value of the wrong
+    form stands for it among the other fields."""
+    payload = _filled({"legaldown": metadata.legaldown})
+    if "title" not in metadata.fields:
+        payload["title"] = metadata.title
+    payload |= _filled({"subtitle": metadata.subtitle})
+    if metadata.amends:
+        amends = metadata.amends
+        payload["amends"] = _required({"title": amends.title}, amends.fields) | _filled({"file": amends.file})
+        payload["amends"] |= amends.fields
+    if metadata.parties:
+        payload["parties"] = [_party(party) for party in metadata.parties]
+    payload |= _filled({"language": metadata.language})
     if metadata.translations:
         payload["translations"] = metadata.translations
-    if metadata.authoritative:
-        payload["authoritative"] = metadata.authoritative
-    if metadata.adopted_by:
-        payload["adopted_by"] = metadata.adopted_by
-    if metadata.adoption_date:
-        payload["adoption_date"] = metadata.adoption_date
-    if isinstance(metadata.supersedes, Amends):
-        supersedes_obj: dict[str, Any] = {"title": metadata.supersedes.title}
-        if metadata.supersedes.file:
-            supersedes_obj["file"] = metadata.supersedes.file
-        payload["supersedes"] = supersedes_obj
-    elif metadata.supersedes:
-        payload["supersedes"] = metadata.supersedes
+    payload |= _filled({"authoritative": metadata.authoritative})
     if metadata.attachments:
-        # Each with its required fields, empty ones too (attachment-title-empty).
+        # ``id`` first: in a template, each entry begins with it (§T2).
         payload["attachments"] = [
-            {"id": att.id, "title": att.title, "file": att.file}
-            | ({"when": att.when} if att.when else {})
+            _required({"id": att.id}, att.fields)
+            | _filled({"number": att.number})
+            | _required({"title": att.title, "file": att.file}, att.fields)
+            | _filled({"when": att.when})
+            | att.fields
             for att in metadata.attachments
         ]
     if metadata.questions is not None:
         payload["questions"] = metadata.questions
-    if not metadata.include_signatures:
-        # Only the non-default value: a document that leaves signature
-        # blocks out keeps doing so (§2.2 leaves them to the implementation).
-        payload["include_signatures"] = False
-    if metadata.tags:
-        payload["tags"] = metadata.tags
-    return payload
+    return payload | metadata.fields
 
 
-def _side(side: Side) -> dict[str, Any]:
-    """A side as frontmatter (§3.3): its name and parties always, empty ones
-    too."""
-    written: dict[str, Any] = {"name": side.name}
-    if side.label:
-        written["label"] = side.label
-    written["parties"] = [_party(party) for party in side.parties]
-    return written
+def _required(pairs: dict[str, str], fields: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in pairs.items() if key not in fields}
 
 
 def _party(party: Party) -> dict[str, Any]:
-    """A party as frontmatter (§3.4): its name always, its other fields when
-    set, and its custom fields as keys of their own, an empty one too (a row
-    whose label is not yet written). When keys cannot hold them all — a
-    label written twice, or naming one of the party's fields — they are
-    written as its ``custom_fields`` list instead, in order, which the
-    parser reads as well."""
-    written: dict[str, Any] = {"name": party.name}
-    for key in ("label", "type", "legal_name", "identification_number", "address", "date_of_birth"):
-        if value := getattr(party, key):
-            written[key] = value
+    """A party as frontmatter (§3.4)."""
+    written = _required({"id": party.id}, party.fields) | _filled({"side": party.side})
+    written |= _required({"legal_name": party.legal_name}, party.fields)
+    written |= _filled({
+        key: getattr(party, key) for key in ("type", "identification_number", "address", "date_of_birth")
+    })
     if party.representatives:
         written["representatives"] = [
-            {"name": rep.name} | ({"title": rep.title} if rep.title else {}) for rep in party.representatives
+            _required({"name": person.name}, person.fields) | _filled({"title": person.title}) | person.fields
+            for person in party.representatives
         ]
-    labels = [custom.label.strip() for custom in party.custom_fields]
-    if len(set(labels)) == len(labels) and not PARTY_KEYS.intersection(labels):
-        written.update(zip(labels, (custom.value for custom in party.custom_fields), strict=True))
-    elif labels:
-        written["custom_fields"] = [
-            {"label": label, "value": custom.value} for label, custom in zip(labels, party.custom_fields, strict=True)
-        ]
-    return written
+    if not party.signs:
+        written["signs"] = False
+    return written | party.fields
 
 
 def _opens_block(text: str, *, in_item: bool = False) -> bool:
     """True if *text* at the margin would open a code block, a heading (in a
     list item, an empty one too), or an HTML block rather than a paragraph."""
-    heading = ATX_HEADING_RE if in_item else HEADING_RE
+    heading = ATX_HEADING_RE if in_item else ATX_HEADING_RE
     return bool(FENCE_OPEN_RE.match(text) or heading.match(text) or html_block_end([text], 0) is not None)
 
 
@@ -211,7 +177,7 @@ def _joined_lines(first: str, rest: list[str]) -> list[str]:
     (``_joins_definition``): *first* as it is when that continues the
     definition's paragraph, else four columns in, then *rest* as
     ``_lines_of_paragraph`` has them."""
-    return _lines_of_paragraph(first if _continues(["[a]: b", first]) else "    " + first, rest)
+    return _lines_of_paragraph(first if _continues(["[a]: b"], first) else "    " + first, rest)
 
 
 def _paragraph(text: str, *, in_item: bool = False, joined: bool = False) -> str:
@@ -245,6 +211,7 @@ def _lines_of_paragraph(first: str, rest: list[str]) -> list[str]:
     each without its indentation (``paragraph_text``) and, when it would not
     continue the paragraph, four columns in."""
     written = [first]
+    whole = True  # what is written so far reads as one paragraph
     for line in rest:
         line = line.lstrip(" \t")
         # Written as it is where the parser reads it as continuing the
@@ -253,17 +220,26 @@ def _lines_of_paragraph(first: str, rest: list[str]) -> list[str]:
         # of lines that need it but for lazy ones (``===`` under a quote's
         # or an item's paragraph, where it is no underline), nor a title or
         # label of a definition (``- b`` in its title, #92).
-        written.append(line if _continues([*written, line]) else "    " + line)
+        if not (whole and _continues(written, line)):
+            line = "    " + line
+            whole = whole and _continues(written, line)
+        written.append(line)
     return written
 
 
-def _continues(lines: list[str]) -> bool:
-    """True if *lines* at the margin read as one paragraph: neither a table
-    (GFM) nor a paragraph that ends, as a setext heading or otherwise,
-    before its last line. A line of ``#`` alone, which only outside items
-    and quotes the parser reads as text (a section's heading needs text),
-    ends it too, as it does for CommonMark."""
-    return _parse_table(lines, 0) is None and _paragraph_end(lines, 0, False, headings=False) == (len(lines), 0)
+def _continues(written: list[str], line: str) -> bool:
+    """True if *line*, at the margin after the lines *written*, which read as one
+    paragraph, goes on with it: it makes neither a table with the line before
+    it (GFM) nor ends the paragraph, as an underline or otherwise."""
+    if len(written) == 1:
+        return _is_paragraph([*written, line])
+    lines = [*written[-2:], line]  # (whether a line ends the paragraph depends on it and the next one alone)
+    return _paragraph_end(lines, 0, False) == (len(lines), 0)
+
+
+def _is_paragraph(lines: list[str]) -> bool:
+    """True if *lines* at the margin read as one paragraph."""
+    return _parse_table(lines, 0) is None and _paragraph_end(lines, 0, False) == (len(lines), 0)
 
 
 def _paragraph_line(text: str, *, in_item: bool, alone: bool) -> str:
@@ -384,14 +360,22 @@ def _render_block(block: Block, *, in_item: bool = False) -> str:
         # trailing whitespace is kept (it may be a hard break); a blank line
         # is written as ">".
         lines = block.text.split("\n")
-        return "\n".join(">" if is_blank(line) else f"> {_expand_prefix(line)}" for line in lines)
+        written = [">" if is_blank(line) else f"> {_expand_prefix(line)}" for line in lines]
+        if block.lazy_lines and is_drafting_note(block):
+            # A clause directly under a drafting note stays outside its ``>``, where the validator finds it;
+            # not where the note would be read as another (its text was changed in code).
+            lazy = set(block.lazy_lines)
+            as_read = [line if number in lazy else quoted for number, (line, quoted) in enumerate(zip(lines, written, strict=True))]
+            if _read_quote(as_read, 0)[:2] == _read_quote(written, 0)[:2]:
+                written = as_read
+        return "\n".join(written)
     if block.kind == "table":
         # GFM needs a header row; a table built without one gets empty
         # header cells, as wide as its widest row.
         width = len(block.headers) or max((len(row) for row in block.rows), default=0) or 1
         headers = block.headers + [""] * (width - len(block.headers))
         align = block.align[:width] + [""] * (width - len(block.align))
-        rows = [row[:width] + [""] * (width - len(row)) for row in block.rows]
+        rows = [row + [""] * (width - len(row)) for row in block.rows]
         return "\n".join(
             [
                 _table_row(headers),
@@ -625,7 +609,7 @@ def _render_blocks(blocks: list[Block], *, last: bool = False, in_item: bool = F
                 under = _paragraph(text, joined=True)
                 lines = under.split("\n")
                 # Written under the definition they are its paragraph's, one paragraph, and no more of it.
-                if not (_continues(["[a]: b", *lines]) and _reads_apart(definition_lines[index - 1], reads[index - 1], lines)):
+                if not (_is_paragraph(["[a]: b", *lines]) and _reads_apart(definition_lines[index - 1], reads[index - 1], lines)):
                     under = None
             joined = under is not None
             rendered = _render_block(block, in_item=in_item) if under is None else under
@@ -679,10 +663,26 @@ def _ends_open(blocks: list[Block]) -> bool:
 class _BlockDumper(yaml.SafeDumper):
     """Writes every value in full, never as an ``&anchor``/``*alias``: a
     question declaration shared in the source gets lines of its own, so
-    assembly can edit each one (§15.2)."""
+    assembly can edit each one (§T2)."""
 
     def ignore_aliases(self, data: Any) -> bool:
         return True
+
+
+def _represent_text(dumper: _BlockDumper, value: str) -> yaml.Node:
+    """A text, in quotation marks when it holds a directive (§3.10): YAML itself asks for them only
+    where a space follows the colon, as in ``{{placeholder: x}}``. A character that PyYAML would write
+    as a line ending, though YAML 1.2 has none in it, is written as an escape."""
+    style = '"' if any(char in value for char in NO_LINE_ENDS) else "'" if "{{" in value else None
+    return dumper.represent_scalar("tag:yaml.org,2002:str", value, style=style)
+
+
+_BlockDumper.add_representer(str, _represent_text)
+
+
+def write_yaml(values: dict[str, Any]) -> str:
+    """*values* as YAML that this package and any reader of YAML 1.2 read as the same values, on unbroken lines."""
+    return yaml.dump(values, Dumper=_BlockDumper, sort_keys=False, allow_unicode=True, width=float("inf"))
 
 
 # ── Public API ────────────────────────────────────────────────────
@@ -707,7 +707,8 @@ def serialize(document: Document) -> str:
     bare = document.metadata.frontmatter_absent and payload == _metadata_to_frontmatter(metadata_from_dict({}))
     parts: list[str] = []
     if not bare:
-        frontmatter = yaml.dump(payload, Dumper=_BlockDumper, sort_keys=False, allow_unicode=True).strip()
+        # Never folded: a directive in a value stands on one line (§3.10).
+        frontmatter = write_yaml(payload).strip("\n")
         parts = ["---", frontmatter, "---"]
     preamble = _render_blocks(document.preamble, last=not document.sections)
     if bare and preamble[1:2] and preamble[1].split("\n", 1)[0] == "---":
@@ -715,7 +716,7 @@ def serialize(document: Document) -> str:
     parts.extend(preamble)
     blocks = document.preamble
     for number, section in enumerate(document.sections, 1):
-        heading = f"{'#' * section.level} {section.title.strip()}"
+        heading = _heading(Block(kind="heading", text=section.title, level=section.level))
         marker = format_marker(Marker(section.identifier.strip(), section.condition.strip()))
         if marker:
             heading += " " + marker

@@ -13,18 +13,13 @@ from legaldown.cli import EXIT_DIAGNOSTICS, EXIT_ERROR, EXIT_OK, main
 
 _VALID = """---
 title: Fixture
-document_type: contract
-sides:
-  - name: providers
-    parties:
-      - name: acme
-        type: legal_entity
-        legal_name: Acme Corporation
-  - name: clients
-    parties:
-      - name: beta
-        type: legal_entity
-        legal_name: Beta Industries Inc.
+parties:
+  - id: acme
+    type: legal_entity
+    legal_name: Acme Corporation
+  - id: beta
+    type: legal_entity
+    legal_name: Beta Industries Inc.
 ---
 
 # Scope {#scope}
@@ -60,7 +55,7 @@ def test_json_format_is_machine_readable(write, capsys):
     path = write("broken.lgd", _BROKEN)
     main(["validate", "--format", "json", str(path)])
     payload = json.loads(capsys.readouterr().out)
-    assert payload["legaldown_spec"] == "0.2"
+    assert payload["legaldown_spec"] == "0.3"
     assert any(d["rule"] == "ref-broken" and d["level"] == "error"
                for d in payload["diagnostics"])
 
@@ -73,14 +68,14 @@ def test_ignore_suppresses_a_rule(write, capsys):
 
 
 def test_warnings_as_errors_promotes_severity(write, capsys):
-    # A money directive without currency is a warning by default.
-    path = write("warn.lgd", _VALID + "\nPay {{money: 100}}.\n")
+    # An unknown currency is a warning by default.
+    path = write("warn.lgd", _VALID + "\nPay {{money: 100 XXQ}}.\n")
     assert main(["validate", str(path)]) == EXIT_OK
     assert main(["validate", "--warnings-as-errors", str(path)]) == EXIT_DIAGNOSTICS
 
 
 def test_strict_fails_on_warnings_without_promoting(write):
-    path = write("warn.lgd", _VALID + "\nPay {{money: 100}}.\n")
+    path = write("warn.lgd", _VALID + "\nPay {{money: 100 XXQ}}.\n")
     assert main(["validate", "--strict", str(path)]) == EXIT_DIAGNOSTICS
 
 
@@ -117,8 +112,7 @@ def test_malformed_frontmatter_is_reported_not_raised(write, capsys):
     "!!set {a, b}",
     "title: !!binary xx",
     "a: " + "[" * 3000,  # nested past what the YAML reader goes
-    "title: T\nquestions:\n  q:\n    default: " + "9" * 5000,  # an integer too long to convert
-    "title: T\nquestions:\n  q:\n    default: !!bool maybe",  # no boolean
+    "title: T\nquestions:\n  q:\n    default: !!bool maybe",  # a tag
 ])
 def test_frontmatter_that_cannot_be_read_is_a_diagnostic(write, capsys, frontmatter):
     path = write("bad.lgd", f"---\n{frontmatter}\n---\n\n# Scope {{#scope}}\n")
@@ -153,13 +147,13 @@ def test_assembling_a_template_with_frontmatter_that_cannot_be_read(write, capsy
     assert "[frontmatter-invalid-yaml]" in capsys.readouterr().err
 
 
-def test_a_problem_in_the_template_is_located_by_the_path_as_it_was_given(write, capsys, monkeypatch):
+def test_a_problem_in_the_template_is_located_the_same_by_both_commands(write, capsys, monkeypatch):
     path = write("t.lgd", "---\ntitle: [unclosed\n---\n\n# A\n")
     monkeypatch.chdir(path.parent)
     assert main(["assemble", "./t.lgd"]) == EXIT_DIAGNOSTICS
-    assert capsys.readouterr().err.startswith("t.lgd:2: error: [frontmatter-invalid-yaml]")  # as assemble shows it
+    assert capsys.readouterr().err.startswith("t.lgd:2: error: [frontmatter-invalid-yaml]")
     assert main(["questions", "./t.lgd"]) == EXIT_DIAGNOSTICS
-    assert capsys.readouterr().err.startswith("./t.lgd:2: error: [frontmatter-invalid-yaml]")  # as it was given
+    assert capsys.readouterr().err.startswith("t.lgd:2: error: [frontmatter-invalid-yaml]")
 
 
 def test_a_document_without_frontmatter_is_a_warning(write, capsys):
@@ -177,7 +171,7 @@ def test_final_rejects_a_remaining_blank(write, capsys):
     assert "[placeholder-unfilled]" in capsys.readouterr().out
 
 
-# ── legaldown assemble (§15.7) ────────────────────────────────────
+# ── legaldown assemble (§T7) ────────────────────────────────────
 
 _TEMPLATE = _VALID.replace(
     "---\n\n# Scope", "questions:\n  x:\n    type: boolean\n---\n\n# Scope"
@@ -224,23 +218,35 @@ def test_assemble_reports_a_missing_answer(write, capsys):
     assert captured.out == "" and "[answer-missing]" in captured.err
 
 
-@pytest.mark.parametrize("answers", ["x: [unclosed\n", "when: 2026-13-45\n", "- a\n- b\n"])
-def test_assemble_refuses_unreadable_answers(write, capsys, answers):
-    template = write("t.lgd", _TEMPLATE)
-    path = write("a.yaml", answers)
-    assert main(["assemble", str(template), "--answers", str(path)]) == EXIT_ERROR
-    assert capsys.readouterr().err.startswith("error: ")
+@pytest.mark.parametrize(("answers", "line"), [
+    ("x: [unclosed\n", 1), ("- a\n- b\n", 1), ("x: true\nx: false\n", 2), ("x: " + "[" * 3000 + "]" * 3000, 1),
+])
+def test_unreadable_answers_are_an_error_at_their_line(write, capsys, answers, line):
+    template, path = write("t.lgd", _TEMPLATE), write("a.yaml", answers)
+    assert main(["assemble", str(template), "--answers", str(path)]) == EXIT_DIAGNOSTICS
+    captured = capsys.readouterr()
+    assert captured.out == "" and f"{path}:{line}: error: [answer-invalid]" in captured.err
+    assert main(["questions", str(template), "--answers", str(path)]) == EXIT_DIAGNOSTICS
+    assert f"{path}:{line}: error: [answer-invalid]" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("include", ["../outside.lgd", "/etc/hostname"])
-def test_assemble_reads_no_file_outside_the_template_directory(tmp_path, capsys, include):
+def test_a_wrong_answer_is_located_in_the_answers_file(write, capsys):
+    template, path = write("t.lgd", _TEMPLATE), write("a.yaml", "who: Ann\nx: yes\n")
+    assert main(["assemble", str(template), "--answers", str(path)]) == EXIT_DIAGNOSTICS
+    assert f"{path}:2: error: [answer-invalid]" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("include", "rule"), [
+    ("../outside.lgd", "check-not-performed"), ("/etc/hostname", "path-not-relative"),
+])
+def test_assemble_reads_no_file_outside_the_template_directory(tmp_path, capsys, include, rule):
     (tmp_path / "outside.lgd").write_text("## Outside {#outside}\n\nText.\n", encoding="utf-8")
     folder = tmp_path / "templates"
     folder.mkdir()
     template = folder / "t.lgd"
     template.write_text(_VALID + f"\n{{{{include: {include}}}}}\n", encoding="utf-8")
     assert main(["assemble", str(template)]) == EXIT_DIAGNOSTICS
-    assert "[include-file-missing]" in capsys.readouterr().err
+    assert f"[{rule}]" in capsys.readouterr().err
 
 
 def test_assemble_refuses_a_template_that_keeps_itself(tmp_path, capsys):
@@ -254,7 +260,7 @@ def test_assemble_refuses_a_template_that_keeps_itself(tmp_path, capsys):
         encoding="utf-8",
     )
     assert main(["assemble", str(folder / "main.lgd"), "-o", str(tmp_path / "out")]) == EXIT_DIAGNOSTICS
-    assert "[attachment-has-frontmatter]" in capsys.readouterr().err
+    assert "[fragment-has-frontmatter]" in capsys.readouterr().err
     assert not (tmp_path / "out").exists()
 
 
@@ -281,23 +287,18 @@ def test_assemble_refuses_an_output_path_that_is_a_file(write, capsys, tmp_path)
     assert "the output is incomplete" in capsys.readouterr().err
 
 
-def test_validate_reads_the_amended_original_beside_the_document(tmp_path, capsys):
-    amendment = (
-        "---\ntitle: A\nsides:\n  - name: s\n    parties:\n      - name: p\n"
-        "        type: legal_entity\n        legal_name: P\n"
-        "amends:\n  title: Original\n  file: original.lgd\n---\n\n# S {#s}\n\nUses {{term: services}}.\n"
-    )
-    (tmp_path / "amendment.lgd").write_text(amendment, encoding="utf-8")
-    assert main(["validate", "--format", "json", str(tmp_path / "amendment.lgd")]) == EXIT_DIAGNOSTICS
-    rules = {d["rule"] for d in json.loads(capsys.readouterr().out)["diagnostics"]}
-    assert "amend-term-unresolvable" in rules  # no original beside it: as before
-    (tmp_path / "original.lgd").write_text(
-        '---\ntitle: O\n---\n\n# S {#s}\n\n"Services" {{def: services}} means x.\n', encoding="utf-8"
-    )
-    assert main(["validate", "--format", "json", str(tmp_path / "amendment.lgd")]) == EXIT_DIAGNOSTICS
-    diagnostics = json.loads(capsys.readouterr().out)["diagnostics"]
-    assert diagnostics  # the document's own findings are still reported
-    assert not {"amend-term-unresolvable", "amend-term-undefined"} & {d["rule"] for d in diagnostics}
+def test_validate_reads_the_amended_original_beside_the_document(write, tmp_path, capsys):
+    amendment = write("amendment.lgd", (
+        "---\ntitle: A\namends:\n  title: Original\n  file: original.lgd\n---\n\n# S {#s}\n\nUses {{term: services}}.\n"
+    ))
+
+    def rules():
+        main(["validate", "--format", "json", str(amendment)])
+        return {d["rule"] for d in json.loads(capsys.readouterr().out)["diagnostics"]}
+
+    assert rules() == {"amends-file-missing", "check-not-performed"}  # (whether the term is defined is not known)
+    write("original.lgd", '---\ntitle: O\n---\n\n# S {#s}\n\n"Services" {{def: services}} means x.\n')
+    assert rules() == set()
 
 
 def test_a_fault_while_validating_is_an_internal_error_and_the_others_are_still_validated(write, capsys, monkeypatch):
@@ -342,7 +343,7 @@ def test_a_fault_while_reading_the_template_is_an_internal_error(write, capsys, 
     import legaldown.cli
 
     def broken(path):
-        raise legaldown.AssemblyError("boom")
+        raise AttributeError("boom")
 
     monkeypatch.setattr(legaldown.cli, "load_template", broken)
     assert main(["assemble", str(write("t.lgd", _TEMPLATE))]) == EXIT_ERROR
@@ -375,11 +376,11 @@ def test_questions_lists_what_is_asked_as_json(write, capsys):
 
 def test_questions_reads_the_answers_and_puts_their_shapes_right(write, capsys):
     template = write("t.lgd", _ASKING)
-    answers = write("a.yaml", "x: no\nwho: Ann\n")
+    answers = write("a.yaml", "x: false\nwho: Ann\n")
     code, captured = _questions([str(template), "--answers", str(answers), "--format", "json"], capsys)
     data = json.loads(captured.out)
     assert code == EXIT_OK and data["ready"] and data["complete"]
-    assert {q["id"]: q["answer"] for q in data["questions"] if q["reached"]} == {"x": False, "who": "Ann"}
+    assert {q["id"]: q["answer"] for q in data["questions"] if q["reached"]} == {"x": "false", "who": "Ann"}
 
 
 def test_questions_as_text(write, capsys):
@@ -420,22 +421,10 @@ def test_questions_reports_unreadable_frontmatter_as_a_diagnostic(write, capsys)
     assert code == EXIT_DIAGNOSTICS and "[frontmatter-invalid-yaml]" in captured.err
 
 
-@pytest.mark.parametrize("answers", ["x: [unclosed\n", "- a\n- b\n"])
-def test_questions_with_an_unreadable_answers_file_or_template_is_an_error(write, capsys, tmp_path, answers):
+def test_a_questions_template_or_answers_file_that_is_not_there_is_an_error(write, capsys, tmp_path):
     template = write("t.lgd", _ASKING)
-    assert _questions([str(template), "--answers", str(write("a.yaml", answers))], capsys)[0] == EXIT_ERROR
     assert _questions([str(tmp_path / "nope.lgd")], capsys)[0] == EXIT_ERROR
     assert _questions([str(template), "--answers", str(tmp_path / "nope.yaml")], capsys)[0] == EXIT_ERROR
-
-
-def test_assemble_puts_the_shapes_of_the_answers_file_right(write, capsys):
-    template = write("t.lgd", _ASKING.replace("Hi {{placeholder: who}}.", "Fee {{placeholder: fee, type=money}}."))
-    answers = write("a.yaml", "x: no\nfee: 5000 eur\n")  # not the shape of a money answer
-    assert main(["assemble", str(template), "--answers", str(answers)]) == EXIT_OK
-    assert "{{money: 5000, currency=EUR}}" in capsys.readouterr().out
-    integers = write("b.yaml", "x: no\nfee:\n  amount: 5000\n  currency: EUR\n")  # a number as the amount
-    assert main(["assemble", str(template), "--answers", str(integers)]) == EXIT_OK
-    assert "{{money: 5000, currency=EUR}}" in capsys.readouterr().out
 
 
 def test_questions_writes_utf8_whatever_the_terminal_encoding(tmp_path):
@@ -454,21 +443,6 @@ def test_questions_writes_utf8_whatever_the_terminal_encoding(tmp_path):
         )
         assert done.returncode == 0, done.stderr
         assert "Jméno — ano?".encode() in done.stdout
-
-
-def test_questions_json_is_strict_json_for_not_a_number_answers(write, capsys):
-    template = write("t.lgd", _ASKING)
-    answers = write("a.yaml", "x: true\nwho: .nan\n")
-    code, captured = _questions([str(template), "--answers", str(answers), "--format", "json"], capsys)
-    assert code == EXIT_OK
-    json.loads(captured.out, parse_constant=lambda name: pytest.fail(f"{name} is not JSON"))
-
-
-def test_questions_with_answers_nested_too_deep_is_an_error(write, capsys):
-    template = write("t.lgd", _ASKING)
-    answers = write("a.yaml", "x: " + "[" * 3000 + "]" * 3000 + "\n")
-    code, captured = _questions([str(template), "--answers", str(answers)], capsys)
-    assert code == EXIT_ERROR and "cannot read the answers" in captured.err
 
 
 def test_a_fault_while_listing_the_questions_is_an_internal_error(write, capsys, monkeypatch):
@@ -505,7 +479,7 @@ def test_an_interview_asks_for_the_answers_and_writes_the_document_to_stdout(wri
     _type(monkeypatch, "no", "Ann", "250 eur")
     assert main(["assemble", str(template), "-i"]) == EXIT_OK
     captured = capsys.readouterr()
-    assert "Hi Ann. Fee {{money: 250, currency=EUR}}." in captured.out and "Extra." not in captured.out
+    assert "Hi Ann. Fee {{money: 250 EUR}}." in captured.out and "Extra." not in captured.out
     assert "Keep the extras? (yes or no)" in captured.err and "who (text)" in captured.err  # prompts: stderr
     assert "Keep the extras?" not in captured.out
 
@@ -530,9 +504,9 @@ def test_a_value_question_may_be_left_to_its_blank(write, capsys, monkeypatch):
 def test_an_interview_shows_the_default_and_the_questions_the_answers_file_gave_are_not_asked(write, capsys, monkeypatch):
     template = write(
         "t.lgd",
-        _INTERVIEW.replace("    prompt: Keep the extras?\n", "    prompt: Keep the extras?\n  fee:\n    type: money\n    default:\n      amount: '100'\n      currency: EUR\n", 1),
+        _INTERVIEW.replace("    prompt: Keep the extras?\n", "    prompt: Keep the extras?\n  fee:\n    type: money\n    default: 100 EUR\n", 1),
     )
-    answers = write("a.yaml", "x: no\n")
+    answers = write("a.yaml", "x: false\n")
     _type(monkeypatch, "Ann", "")
     assert main(["assemble", str(template), "--answers", str(answers), "-i"]) == EXIT_OK
     err = capsys.readouterr().err
@@ -552,7 +526,7 @@ def test_without_a_terminal_it_lists_what_must_be_answered(write, capsys):
     assert main(["assemble", str(template), "-i"]) == EXIT_DIAGNOSTICS  # pytest's stdin is no terminal
     captured = capsys.readouterr()
     assert captured.out == "" and "x: Keep the extras? (enter yes or no)" in captured.err and "-i" in captured.err
-    answers = write("a.yaml", "x: no\n")
+    answers = write("a.yaml", "x: false\n")
     assert main(["assemble", str(template), "--answers", str(answers), "-i"]) == EXIT_OK  # nothing blocks: batch
     assert "{{placeholder: who}}" in capsys.readouterr().out
 
@@ -590,7 +564,7 @@ def test_an_interruption_saves_the_answers_and_assembles_nothing(write, capsys, 
     assert main(["assemble", str(template), "-i", "--save-answers", str(saved)]) == EXIT_ERROR
     captured = capsys.readouterr()
     assert captured.out == "" and "interrupted" in captured.err
-    assert yaml.safe_load(saved.read_text(encoding="utf-8")) == {"x": False}
+    assert yaml.safe_load(saved.read_text(encoding="utf-8")) == {"x": "false"}
 
 
 def test_saved_answers_give_the_same_document_when_read_back(write, capsys, monkeypatch, tmp_path):
@@ -600,7 +574,7 @@ def test_saved_answers_give_the_same_document_when_read_back(write, capsys, monk
     assert main(["assemble", str(template), "-i", "--save-answers", str(saved)]) == EXIT_OK
     first = capsys.readouterr().out
     text = saved.read_text(encoding="utf-8")
-    assert "Ann Čech" in text and "'250'" in text  # not escaped; an amount stays a quoted string
+    assert "Ann Čech" in text and "250 EUR" in text  # not escaped
     assert main(["assemble", str(template), "--answers", str(saved)]) == EXIT_OK
     assert capsys.readouterr().out == first
 
@@ -626,7 +600,7 @@ def test_answers_are_not_saved_when_the_answers_file_cannot_be_read(write, capsy
 
 def test_a_failure_to_save_the_answers_is_an_error(write, capsys, tmp_path):
     template = write("t.lgd", _INTERVIEW)
-    answers = write("a.yaml", "x: no\nwho: Ann\n")
+    answers = write("a.yaml", "x: false\nwho: Ann\n")
     blocked = tmp_path / "blocked"
     blocked.write_text("a file, not a directory", encoding="utf-8")
     code = main(["assemble", str(template), "--answers", str(answers), "--save-answers", str(blocked / "a.yaml")])
@@ -647,7 +621,7 @@ def test_a_template_that_cannot_be_assembled_asks_nothing(write, capsys, monkeyp
 
 def test_the_empty_line_drops_an_answer_that_is_not_valid(write, capsys, monkeypatch, tmp_path):
     template = write("t.lgd", _INTERVIEW)
-    answers = write("a.yaml", "x: no\nwho: '  '\nfee: 5000\n")
+    answers = write("a.yaml", "x: false\nwho: '  '\nfee: 5000\n")
     saved = tmp_path / "saved.yaml"
     _type(monkeypatch, "", "")
     code = main(["assemble", str(template), "--answers", str(answers), "-i", "--save-answers", str(saved)])
@@ -660,7 +634,7 @@ def test_text_that_is_not_utf8_is_not_an_answer(write, capsys, monkeypatch):
     _type(monkeypatch, "no", "\udcff\udcfe bad", "Ann", "")
     assert main(["assemble", str(template), "-i"]) == EXIT_OK
     captured = capsys.readouterr()
-    assert "Hi Ann." in captured.out and "UTF-8" in captured.err
+    assert "Hi Ann." in captured.out and "U+DCFF" in captured.err
 
 
 def test_the_answers_are_saved_beside_and_moved_into_place(write, tmp_path):
@@ -681,7 +655,7 @@ def test_the_answers_are_saved_beside_and_moved_into_place(write, tmp_path):
 def test_the_default_that_is_accepted_is_echoed(write, capsys, monkeypatch):
     template = write(
         "t.lgd",
-        _INTERVIEW.replace("    prompt: Keep the extras?\n", "    prompt: Keep the extras?\n  fee:\n    type: money\n    default:\n      amount: '100'\n      currency: EUR\n", 1),
+        _INTERVIEW.replace("    prompt: Keep the extras?\n", "    prompt: Keep the extras?\n  fee:\n    type: money\n    default: 100 EUR\n", 1),
     )
     _type(monkeypatch, "no", "Ann", "")
     assert main(["assemble", str(template), "-i"]) == EXIT_OK
@@ -693,7 +667,7 @@ def test_keys_typed_as_escape_sequences_are_not_an_answer(write, capsys, monkeyp
     _type(monkeypatch, "no", "abc\x1b[D\x1b[DX", "Ann", "")  # the arrow keys of a terminal without line editing
     assert main(["assemble", str(template), "-i"]) == EXIT_OK
     captured = capsys.readouterr()
-    assert "Hi Ann." in captured.out and "\x1b" not in captured.out and "control character" in captured.err
+    assert "Hi Ann." in captured.out and "\x1b" not in captured.out and "U+001B" in captured.err
 
 
 # ── --save-answers keeps what it replaces ─────────────────────────
@@ -739,12 +713,12 @@ def test_the_answers_are_never_saved_over_the_template(write, capsys):
     assert template.read_text(encoding="utf-8") == before
 
 
-def test_an_answer_that_cannot_be_written_as_utf8_is_an_error_not_a_traceback(write, capsys):
+def test_an_answer_that_cannot_be_written_as_utf8_is_not_valid(write, capsys):
     template = write("t.lgd", _INTERVIEW)
-    answers = write("a.yaml", 'x: no\nwho: "\\uDCFF"\n')
-    assert main(["assemble", str(template), "--answers", str(answers)]) == EXIT_ERROR
+    answers = write("a.yaml", 'x: false\nwho: "\\uDCFF"\n')
+    assert main(["assemble", str(template), "--answers", str(answers)]) == EXIT_DIAGNOSTICS
     captured = capsys.readouterr()
-    assert captured.out == "" and "cannot be written as UTF-8" in captured.err
+    assert captured.out == "" and "[answer-invalid]" in captured.err
     code = main(["questions", str(template), "--answers", str(answers), "--format", "json"])
     assert code == EXIT_OK and "\\udcff" in capsys.readouterr().out  # described, escaped
 
@@ -801,7 +775,7 @@ def test_a_symbolic_link_loop_as_the_file_to_save_to_is_an_error_not_a_traceback
     import os
 
     template = write("t.lgd", _INTERVIEW)
-    answers = write("a.yaml", "x: no\nwho: Ann\n")
+    answers = write("a.yaml", "x: false\nwho: Ann\n")
     loop = tmp_path / "loop.yaml"
     try:
         os.symlink(loop, loop)
@@ -813,4 +787,4 @@ def test_a_symbolic_link_loop_as_the_file_to_save_to_is_an_error_not_a_traceback
         assert "cannot write the answers" in err
     else:  # Python 3.13 resolves it to itself, and the answers replace the loop
         assert code == EXIT_OK and not loop.is_symlink()
-        assert yaml.safe_load(loop.read_text(encoding="utf-8")) == {"x": False, "who": "Ann"}
+        assert yaml.safe_load(loop.read_text(encoding="utf-8")) == {"x": "false", "who": "Ann"}

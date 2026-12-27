@@ -21,6 +21,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import sys
@@ -31,12 +32,14 @@ from typing import Any
 import yaml
 
 from . import SPEC_VERSION, __version__
-from .assembly import AssemblyResult, frontmatter_diagnostic
-from .files import within, write_atomically
-from .parser import FrontmatterError, load
-from .template import AnswersError, Form, Template, diagnostic_dict, load_answers, load_template
-from .validator import validate
-from .validator.fragments import FragmentKind
+from .answers import Answers, AnswersError, load_answers
+from .files import file_identity, within, write_atomically
+from .frontmatter import FrontmatterError
+from .parser import load
+from .serializer import write_yaml
+from .template import Form, Template, diagnostic_dict, load_template
+from .validator import Diagnostic, FragmentKind, validate
+from .validator.access import is_legaldown
 
 # Exit codes: 0 clean, 1 diagnostics found, 2 usage/IO failure.
 EXIT_OK = 0
@@ -131,22 +134,6 @@ def _print_text(diagnostics: list[dict], *, quiet: bool) -> None:
     print(f"\n{summary}" if diagnostics else "No issues found.", file=sys.stderr)
 
 
-def file_identity(path: str | os.PathLike[str]) -> tuple[Any, ...]:
-    """What makes two paths one file: its device and inode when it is there (a link, a link in a
-    directory on the way, a hard link, and a spelling in another case on a file system that
-    ignores case are all the file), and otherwise its absolute path in the case the system
-    compares by. Used for the files of a validation and of an assembly alike."""
-    try:
-        status = os.stat(path)
-    except (OSError, ValueError):  # not there, or no path at all
-        return ("path", os.path.normcase(os.path.abspath(path)))
-    if not status.st_ino:
-        # Some file systems (FAT, some network and FUSE mounts) give every file inode 0:
-        # there the inode tells no two files apart, and the real path has to.
-        return ("path", os.path.normcase(os.path.realpath(path)))
-    return (status.st_dev, status.st_ino)
-
-
 def _judge(
     d: dict, own_file: tuple[Any, ...], identify: Callable[[str], tuple[Any, ...]]
 ) -> tuple[bool, tuple[Any, ...]]:
@@ -178,14 +165,7 @@ def _run_validate(args: argparse.Namespace) -> int:
 
     for raw_path in args.paths:
         path = Path(raw_path)
-        if path.is_dir():
-            targets = sorted(
-                p
-                for pattern in ("*.lgd", "*.legaldown", "*.legal.md")
-                for p in path.rglob(pattern)
-            )
-        else:
-            targets = [path]
+        targets = sorted(p for p in path.rglob("*") if is_legaldown(p.name)) if path.is_dir() else [path]
         for target in targets:
             # A file named twice, or by a directory and by its own path, or by a link beside it, is
             # one target: validated and reported once, at its first place. A link in another
@@ -261,11 +241,6 @@ def _run_validate(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _read(path: Path) -> str:
-    """*path* as written: no line-break translation, since assembly edits
-    the template byte for byte (§15.7.2)."""
-    with path.open(encoding="utf-8", newline="") as handle:
-        return handle.read()
 
 
 def _write_stdout(text: str, errors: str = "strict") -> None:
@@ -288,16 +263,22 @@ def _write(path: Path, text: str) -> None:
         handle.write(text)
 
 
-def _read_answers(path: Path | None) -> tuple[dict[str, Any] | None, str | None]:
-    """The answers set (§15.7.1): a YAML mapping, or empty without a file."""
+def _read_answers(path: Path | None) -> tuple[Answers | None, Diagnostic | None, str | None]:
+    """The answers set (§T7.1), empty without a file: ``(answers, why it cannot be used, failure to read)``."""
     if path is None:
-        return {}, None
+        return Answers(), None, None
     try:
-        return load_answers(path), None
+        return load_answers(path), None, None
     except OSError as exc:
-        return None, f"cannot read {path}: {exc}"
+        return None, None, f"cannot read {path}: {exc}"
     except AnswersError as exc:
-        return None, str(exc)
+        return None, Diagnostic("answer-invalid", "error", f"the answers cannot be read: {exc}", exc.line, str(path)), None
+
+
+def _frontmatter_diagnostic(exc: FrontmatterError, path: Path) -> Diagnostic:
+    return Diagnostic(
+        "frontmatter-invalid-yaml", "error", f"the frontmatter cannot be read: {exc}", line=exc.line or 1, file=path.name
+    )
 
 
 def _ask(prompt: str) -> str | None:
@@ -372,15 +353,26 @@ def _missing_report(template: Template, answers: dict) -> str | None:
 
 
 def _save_answers(path: Path, answers: dict) -> str | None:
-    """*answers* to the YAML file at *path*; a failure as text. Money amounts stay
-    quoted strings, dates the dates they are."""
+    """*answers* to the YAML file at *path*; a failure as text. A text that YAML would
+    read as something else is quoted."""
     try:
-        text = yaml.safe_dump(answers, sort_keys=False, allow_unicode=True, default_flow_style=False)
+        text = write_yaml(dict(answers))
         text.encode("utf-8")
         write_atomically(path, text)
     except (OSError, ValueError, RuntimeError, yaml.YAMLError) as exc:  # a UnicodeEncodeError is a ValueError; a link loop a RuntimeError
         return f"cannot write the answers to {path}: {exc}"
     return None
+
+
+def _is_answers_file(path: Path) -> bool:
+    """Whether the file at *path* may be replaced by the answers: it holds some, or nothing is there yet."""
+    if not path.is_file():
+        return True  # (a folder cannot be written: that is an error of its own)
+    try:
+        load_answers(path)
+    except (OSError, AnswersError):
+        return False
+    return not is_legaldown(path.name)
 
 
 def _same_file(first: Path, second: Path) -> bool:
@@ -421,43 +413,59 @@ def _assemble(args: argparse.Namespace, state: dict[str, Any]) -> int:
     if args.save_answers and _same_file(Path(args.save_answers), template_path):
         print("error: --save-answers names the template itself; it would be overwritten", file=sys.stderr)
         return EXIT_ERROR
-    answers, failure = _read_answers(Path(args.answers) if args.answers else None)
-    state["answers"] = answers
-    result = None
+    answers, unusable, failure = _read_answers(Path(args.answers) if args.answers else None)
     if failure is None:
         try:
             template = load_template(template_path, document_root=args.document_root)
         except FrontmatterError as exc:
-            result = AssemblyResult(diagnostics=[frontmatter_diagnostic(exc)])
+            unusable = _frontmatter_diagnostic(exc, template_path)
         except (OSError, UnicodeDecodeError) as exc:
             failure = f"cannot read {template_path}: {exc}"
         except Exception as exc:
             # Not the template's fault: a bug in this validator, as in ``validate``.
             failure = f"internal error while reading {template_path}: {type(exc).__name__}: {exc} (please report this)"
+    saved = Path(args.save_answers) if args.save_answers else None
+    if (failure is not None or unusable is not None) and saved is not None and (
+        not saved.exists() or (args.answers and _same_file(saved, Path(args.answers)))
+    ):
+        # Which files the template names is not known, so no other file that is there is replaced.
+        state["answers"] = answers
     if failure is not None:
         print(f"error: {failure}", file=sys.stderr)
         return EXIT_ERROR
+    if unusable is not None or answers is None:
+        if unusable is not None:
+            _print_diagnostics([unusable], args)
+        return EXIT_DIAGNOSTICS
+    named = template._names(saved) if saved is not None else None
+    if saved is not None and named is None and not _is_answers_file(saved):
+        print(f"error: --save-answers names {saved}, which is there and is no answers file; it would be overwritten", file=sys.stderr)
+        return EXIT_ERROR
+    if named is not None:
+        print(f"error: --save-answers names '{named}', a file of the template; it would be overwritten", file=sys.stderr)
+        return EXIT_ERROR
+    state["answers"] = answers  # (to be saved from here on, whatever happens)
 
-    if result is None:
-        try:
-            answers = state["answers"] = template.coerce(answers)
-            if args.interactive and not template.problems:  # a template that cannot be assembled asks nothing
-                if sys.stdin.isatty():
-                    if not _interview(template, answers):
-                        _say("End of the input: the questions left are left to their defaults, or their blanks.")
-                else:
-                    report = _missing_report(template, answers)
-                    if report:
-                        print(report, file=sys.stderr)
-                        return EXIT_DIAGNOSTICS
-            result = template.form(answers).assemble()
-        except Exception as exc:
-            # Not the template's fault: a bug in this validator, as in ``validate``.
-            print(f"error: internal error while assembling {template_path}: {type(exc).__name__}: {exc} "
-                  f"(please report this)", file=sys.stderr)
-            return EXIT_ERROR
-    for d in result.diagnostics:
-        print(f"{_location(diagnostic_dict(d), str(template_path))}{d.level}: [{d.rule}] {d.message}", file=sys.stderr)
+    try:
+        if args.interactive and not template.problems:  # a template that cannot be assembled asks nothing
+            if sys.stdin.isatty():
+                if not _interview(template, answers):
+                    _say("End of the input: the questions left are left to their defaults, or their blanks.")
+            else:
+                report = _missing_report(template, answers)
+                if report:
+                    print(report, file=sys.stderr)
+                    return EXIT_DIAGNOSTICS
+        result = template.form(answers).assemble()
+    except Exception as exc:
+        # Not the template's fault: a bug in this validator, as in ``validate``.
+        print(f"error: internal error while assembling {template_path}: {type(exc).__name__}: {exc} "
+              f"(please report this)", file=sys.stderr)
+        return EXIT_ERROR
+    _print_diagnostics(result.diagnostics, args)
+    if result.output_failed:
+        print("error: the assembled document has errors (the lines above are its own), so it was not written; "
+              "please report this", file=sys.stderr)
     if not result.ok:
         if not args.interactive and any(d.rule == "answer-missing" for d in result.diagnostics):
             print("run with -i in a terminal to be asked for them, or give them with --answers", file=sys.stderr)
@@ -491,8 +499,14 @@ def _assemble(args: argparse.Namespace, state: dict[str, Any]) -> int:
     for relative, target in targets.items():
         if problem is None and target is None:
             problem = f"{relative} leads out of the output directory"
-        elif problem is None and target == template_path.resolve():
+        elif problem is None and target is not None and _same_file(target, template_path):
             problem = f"{relative} would overwrite the template"
+        elif problem is None and target is not None and (named := template._names(target)) is not None:
+            problem = f"{relative} would overwrite '{named}', a file of the template"
+        elif problem is None and target is not None and args.save_answers and _same_file(target, Path(args.save_answers)):
+            problem = f"--save-answers names {relative}, which assembly writes"
+        elif problem is None and target is not None and args.answers and _same_file(target, Path(args.answers)):
+            problem = f"{relative} would overwrite the answers"
     if problem is not None:
         print(f"error: {problem}; nothing was written", file=sys.stderr)
         return EXIT_ERROR
@@ -505,32 +519,38 @@ def _assemble(args: argparse.Namespace, state: dict[str, Any]) -> int:
     return EXIT_OK
 
 
-def _load_for_questions(args: argparse.Namespace) -> tuple[Template | None, dict | None, list[dict], str | None]:
-    """The template and the answers for ``questions``: ``(template, answers, problems, failure)``."""
-    answers, failure = _read_answers(Path(args.answers) if args.answers else None)
-    if failure is not None:
-        return None, None, [], failure
+def _load_for_questions(
+    args: argparse.Namespace,
+) -> tuple[Template | None, Answers | None, Diagnostic | None, str | None]:
+    """The template and the answers for ``questions``: ``(template, answers, why they cannot be used, failure)``."""
+    answers, unusable, failure = _read_answers(Path(args.answers) if args.answers else None)
+    if answers is None:
+        return None, None, unusable, failure
     path = Path(args.template)
     try:
-        return load_template(path, document_root=args.document_root), answers, [], None
+        return load_template(path, document_root=args.document_root), answers, None, None
     except FrontmatterError as exc:
-        diagnostic = frontmatter_diagnostic(exc)
-        # No host_dependent: assembly output is never a fragment-mode result (#39).
-        return None, None, [diagnostic_dict(diagnostic)], None
+        return None, None, _frontmatter_diagnostic(exc, path), None
     except (OSError, UnicodeDecodeError) as exc:
-        return None, None, [], f"cannot read {path}: {exc}"
+        return None, None, None, f"cannot read {path}: {exc}"
     except Exception as exc:
-        return None, None, [], f"internal error while reading {path}: {type(exc).__name__}: {exc} (please report this)"
+        return None, None, None, f"internal error while reading {path}: {type(exc).__name__}: {exc} (please report this)"
 
 
-def _location(d: dict, template: str) -> str:
-    """Where a problem or diagnostic of *template* is, as ``assemble`` shows it:
-    the template, or the fragment or attachment file beside it, and the line."""
-    name = _file_name(template, d["file"])
+def _location(d: dict[str, Any], template: str, answers: str | None) -> str:
+    """Where a problem or diagnostic is, as ``assemble`` shows it: a file by its path from the
+    folder of the template, the answers by the path given, and the line."""
+    name = d["file"] if answers and d["file"] == answers else _file_name(template, d["file"])
     return f"{name}:{d['line']}: " if d["line"] else f"{name}: "
 
 
-def _format_form(form: Form, template: str) -> str:
+def _print_diagnostics(diagnostics: list[Diagnostic], args: argparse.Namespace) -> None:
+    for d in diagnostics:
+        where = _location(diagnostic_dict(d), args.template, args.answers)
+        print(f"{where}{d.level}: [{d.rule}] {d.message}", file=sys.stderr)
+
+
+def _format_form(form: Form, template: str, answers: str | None) -> str:
     """The form as text: the questions reached, then what is wrong, then whether it is ready."""
     data = form.as_dict()
     lines = []
@@ -551,33 +571,33 @@ def _format_form(form: Form, template: str) -> str:
     if others:
         lines.append(f"  ({others} more, not asked yet or not at all with these answers)")
     for d in data["problems"]:
-        lines.append(f"problem: {_location(d, template)}[{d['rule']}] {d['message']}")
+        lines.append(f"problem: {_location(d, template, answers)}[{d['rule']}] {d['message']}")
     for d in data["diagnostics"]:
-        lines.append(f"{d['level']}: {_location(d, template)}[{d['rule']}] {d['message']}")
+        lines.append(f"{d['level']}: {_location(d, template, answers)}[{d['rule']}] {d['message']}")
     lines.append("complete" if data["complete"] else "ready, with blanks left" if data["ready"] else "not ready")
     return "\n".join(lines) + "\n"
 
 
 def _run_questions(args: argparse.Namespace) -> int:
-    template, answers, problems, failure = _load_for_questions(args)
+    template, answers, unusable, failure = _load_for_questions(args)
     if failure is not None:
         print(f"error: {failure}", file=sys.stderr)
         return EXIT_ERROR
-    if template is None:  # frontmatter that cannot be read
+    if template is None:  # the frontmatter or the answers cannot be read
+        problems = [] if unusable is None else [unusable]
         if args.format == "json":
-            _write_stdout(json.dumps({"ready": False, "complete": False, "problems": problems,
+            _write_stdout(json.dumps({"ready": False, "complete": False, "problems": [diagnostic_dict(d) for d in problems],
                                       "diagnostics": [], "questions": []}, indent=2, allow_nan=False) + "\n",
                           errors="backslashreplace")
         else:
-            for d in problems:
-                print(f"{_location(d, args.template)}{d['level']}: [{d['rule']}] {d['message']}", file=sys.stderr)
+            _print_diagnostics(problems, args)
         return EXIT_DIAGNOSTICS
     try:
-        form = template.form(template.coerce(answers))
+        form = template.form(answers)
         if args.format == "json":
             text = json.dumps(form.as_dict(), indent=2, ensure_ascii=False, allow_nan=False) + "\n"
         else:
-            text = _format_form(form, args.template)
+            text = _format_form(form, args.template, args.answers)
         ready, problems_found = form.ready, bool(template.problems)
     except Exception as exc:
         # Not the template's fault: a bug in this validator, as in ``validate``.
@@ -593,7 +613,7 @@ def _run_questions(args: argparse.Namespace) -> int:
 _DOCUMENT_ROOT_HELP = (
     "The directory every file a document refers to must lie within (§2.3). {what} A path such as "
     "../shared/part.lgd that stays within DIR is read like any other; without --document-root it is "
-    "valid but not read (the validator says so in ldv-check-skipped), and nothing outside DIR is ever "
+    "valid but not read (the validator says so in check-not-performed), and nothing outside DIR is ever "
     "read. A path that is absolute or begins with a URI scheme is path-not-relative with or without it."
 )
 
@@ -603,7 +623,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="legaldown",
         description=(
             "LegalDown reference validator "
-            f"(specification {SPEC_VERSION}, Core conformance level, Assembly capability)."
+            f"(specification {SPEC_VERSION}; Validate and Assemble, all files)."
         ),
     )
     parser.add_argument("--version", action="version", version=f"legaldown {__version__}")
@@ -640,7 +660,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Check that documents are ready for signature: a remaining placeholder, "
-            "drafting note, or template construct is an error (§15.9)."
+            "drafting note, or template construct is an error, and so is a file that was not read (§16.12)."
         ),
     )
     validate.add_argument(
@@ -649,7 +669,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Validate each file as an include fragment or attachment file on its own (§12.2, §12.4; "
             "--fragment-kind says which): no frontmatter is expected, and what only the including document can settle (a party, "
-            "side, attachment or question it declares, a section or term it defines) is reported "
+            "attachment or question it declares, a section or term it defines) is reported "
             "with \"host_dependent\": true in JSON and \"(host-dependent)\" in text, and does not "
             "affect the exit status."
         ),
@@ -661,10 +681,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "With --fragment: what the files are to the document that uses them, include (the "
             "default; an {{include:}} fragment, §12.2) or attachment (a LegalDown attachment file, "
-            "§12.4). An attachment file's frontmatter or level 1 heading is attachment-has-frontmatter "
-            "or attachment-has-h1 (§16.10); with --template, an include fragment is held to what a "
-            "template's fragment may hold (no condition, drafting note or include, and an explicit "
-            "identifier on every heading, §15.3), and an attachment file only to holding no include."
+            "§12.4, whose first heading is level 2)."
         ),
     )
     host = validate.add_mutually_exclusive_group()
@@ -676,7 +693,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         dest="host_template",
         help=(
-            "With --fragment: the document that includes the fragments is a template (§15.1), so "
+            "With --fragment: the document that includes the fragments is a template (§15), so "
             "they are checked as parts of one. Without --template or --no-template, a fragment is "
             "a template only when it holds a condition or a {{choose:}}."
         ),
@@ -718,16 +735,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     assemble_cmd = sub.add_parser(
         "assemble",
-        help="Assemble a template with an answers set (§15.7).",
+        help="Assemble a template with an answers set (§T7).",
         description=(
-            "Assemble a template with an answers set (§15.7). Include fragments and "
-            "LegalDown attachment files are read relative to the template. A template with "
-            "Errors in the validator's template rules is refused. Exit status as for validate."
+            "Assemble a template with an answers set (§T7). Its included files, LegalDown "
+            "attachment files and linked translations are read relative to the template and assembled "
+            "with it. A template with Errors, or with a file that is not read, is refused, and the "
+            "result is validated before it is written. Exit status as for validate."
         ),
     )
     assemble_cmd.add_argument("template", help="The template file.")
     assemble_cmd.add_argument(
-        "--answers", metavar="FILE", help="YAML mapping of question ids to answers (§15.7.1)."
+        "--answers", metavar="FILE", help="YAML or JSON map of question ids to answers (§T7.1)."
     )
     assemble_cmd.add_argument(
         "--document-root",
@@ -743,8 +761,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         metavar="DIR",
         help=(
-            "Write the assembled template, and the fragments and attachment files it "
-            "keeps, under DIR at their relative paths. Without it the template is "
+            "Write the assembled document, and the included files, attachment files and "
+            "translations it keeps, under DIR at their relative paths. Without it the template is "
             "written to standard output."
         ),
     )
@@ -767,7 +785,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     questions_cmd = sub.add_parser(
         "questions",
-        help="List what a template asks, given the answers so far (§15.7).",
+        help="List what a template asks, given the answers so far (§T7).",
         description=(
             "List the questions a template asks given the answers so far: those reached, "
             "which are unanswered, which stop assembly, and what is wrong with the answers. "
@@ -777,7 +795,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     questions_cmd.add_argument("template", help="The template file.")
     questions_cmd.add_argument(
-        "--answers", metavar="FILE", help="YAML mapping of question ids to answers (§15.7.1)."
+        "--answers", metavar="FILE", help="YAML or JSON map of question ids to answers (§T7.1)."
     )
     questions_cmd.add_argument(
         "--format", choices=("text", "json"), default="text", help="Output format (default: text)."
@@ -801,6 +819,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--template and --no-template are only valid with --fragment")
     if getattr(args, "fragment_kind", None) is not None and not args.fragment:
         parser.error("--fragment-kind is only valid with --fragment")
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        # A character that the encoding of the output does not have (a file in a Windows code page) is
+        # written as an escape: it must not end the report.
+        sys.stdout.reconfigure(errors="backslashreplace")
     return args.func(args)
 
 

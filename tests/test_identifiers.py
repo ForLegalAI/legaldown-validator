@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import pytest
 
+from legaldown.identifiers import generate_identifier, slugify_identifier
 from legaldown.parser import parse
 from legaldown.validator import validate
-from legaldown.validator.helpers import generate_identifier, slugify_identifier
 
 
 @pytest.mark.parametrize(

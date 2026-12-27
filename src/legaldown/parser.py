@@ -17,11 +17,12 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
-import yaml
-
 from .definitions import DefinitionAnchor, block_fragments, find_definition_anchors, fragments_before_target
-from .directives import Directive, lex
+from .directives import Directive, iter_directives
+from .frontmatter import read_frontmatter
+from .inline import scan
 from .markdown import (
+    DRAFTING_MARKER,
     FENCE_OPEN_RE,
     HTML_BLOCK_START_RE,
     LINE_ENDING_RE,
@@ -31,7 +32,6 @@ from .markdown import (
     ItemMarkers,
     LinkDefinitionSource,
     NestedContent,
-    Reading,
     closes_fence,
     dedent,
     fence_end,
@@ -40,9 +40,9 @@ from .markdown import (
     indent_width,
     indented_code_end,
     is_blank,
+    is_drafting_marker,
     item_content_column,
     item_marker_at,
-    link_definitions_reading,
     nested_content,
     paragraph_text,
     split_link_definitions,
@@ -58,183 +58,16 @@ from .models import (
     normalise_field,
     normalise_link_definition,
     normalise_text,
-    normalise_title,
 )
-from .positions import (
-    Repeated,
-    SourceMap,
-    StrippedMap,
-    document_shape,
-    frontmatter_keys,
-    line_breaks,
-    metadata_fields_snapshot,
-    read_maps,
-    repeated_keys,
-    stripped_nodes,
-    written_line_starts,
-    written_maps,
-)
+from .positions import SourceMap, document_content, document_shape, written_line_starts
 
-# ── YAML loader ───────────────────────────────────────────────────
-# PyYAML's implicit timestamp resolution constructs datetime objects — and
-# crashes outright on out-of-range dates like 2026-13-45. LegalDown metadata
-# dates are strings validated by the validator (metadata-date-invalid), so
-# load them as plain scalars.
+# ── Block syntax ──────────────────────────────────────────────────
 
-
-class _StrDateSafeLoader(yaml.SafeLoader):
-    #: After an error that names no place (a value its tag cannot hold), the
-    #: node it was found in (#43): the innermost, which is the value. (A node's
-    #: children are constructed after it, not inside it, so there is no nesting
-    #: of calls to follow.) Set only as the error passes, so a document that can
-    #: be read pays nothing for it.
-    constructing: yaml.Node | None = None
-
-    def __init__(self, stream: Any) -> None:
-        super().__init__(stream)
-        #: For each mapping that merges keys in (``<<``): the entries written in it, and the sources merged.
-        #: Flattening brings the sources' entries into the mapping, so this is taken before (#131).
-        self.merges: dict[yaml.Node, tuple[list[tuple[yaml.Node, yaml.Node]], list[yaml.Node]]] = {}
-        #: The tag YAML resolved each scalar to, for those ``_read_as_written`` reads as text.
-        self.resolved: dict[yaml.Node, str] = {}
-        #: Where each mapping key written as an alias (``*k``) is, by the id of its entry: the entry, and the
-        #: start and end index of the alias. The reader gives an alias its anchor's node, whose marks are the
-        #: anchor's, so this is taken from the alias event as the key is composed (#133).
-        self.alias_keys: dict[int, tuple[tuple[yaml.Node, yaml.Node], int, int]] = {}
-        #: For each mapping that merges keys in: its merge entries (``<<``), in the order written (#133).
-        self.merge_keys: dict[yaml.Node, list[tuple[yaml.Node, yaml.Node]]] = {}
-
-    def compose_mapping_node(self, anchor: Any) -> yaml.MappingNode:
-        # PyYAML's own (6.0.4), but for the alias keys it notes: in place rather than around it, as a wrapper
-        # would add a frame to each level of nesting, which the reader reads by recursion.
-        start_event = self.get_event()
-        tag = start_event.tag
-        if tag is None or tag == "!":
-            tag = self.resolve(yaml.MappingNode, None, start_event.implicit)
-        node = yaml.MappingNode(tag, [], start_event.start_mark, None, flow_style=start_event.flow_style)
-        if anchor is not None:
-            self.anchors[anchor] = node
-        while not self.check_event(yaml.MappingEndEvent):
-            alias = self.peek_event() if self.check_event(yaml.AliasEvent) else None
-            item_key = self.compose_node(node, None)
-            item_value = self.compose_node(node, item_key)
-            entry = (item_key, item_value)
-            node.value.append(entry)
-            if alias is not None:
-                self.alias_keys[id(entry)] = (entry, alias.start_mark.index, alias.end_mark.index)
-        end_event = self.get_event()
-        node.end_mark = end_event.end_mark
-        return node
-
-    def flatten_mapping(self, node: yaml.MappingNode) -> None:
-        # The reader reads a `=` key as text; the tag it resolved to is kept (a `'='` key is text from the start).
-        for key, _value in node.value:
-            if key.tag == _VALUE_TAG:
-                self.resolved[key] = key.tag
-        # Once: flattening deletes the merge keys, and it recurses into each source through this method.
-        if any(key.tag == _MERGE_TAG for key, _value in node.value):
-            self.merge_keys[node] = [entry for entry in node.value if entry[0].tag == _MERGE_TAG]
-            self.merges[node] = (
-                [entry for entry in node.value if entry[0].tag != _MERGE_TAG],
-                [value for key, value in node.value if key.tag == _MERGE_TAG],
-            )
-        super().flatten_mapping(node)
-
-    def construct_object(self, node: yaml.Node, deep: bool = False) -> Any:
-        try:
-            return super().construct_object(node, deep)
-        except Exception:
-            if self.constructing is None:
-                self.constructing = node
-            raise
-
-
-_StrDateSafeLoader.add_constructor(
-    "tag:yaml.org,2002:timestamp",
-    _StrDateSafeLoader.construct_yaml_str,
-)
-
-# A YAML 1.1 reader changes what was written: ``no`` becomes False, ``0.10``
-# becomes 0.1, a ``null`` key becomes None. Frontmatter holds text — ids,
-# names, labels, versions, conditions — so plain scalars are read as
-# written, except in a question's ``default``, whose YAML type the answer
-# rules rely on (§15.7.1). A value left empty or written ``null`` stays absent.
-_STR_TAG = "tag:yaml.org,2002:str"
-_MERGE_TAG = "tag:yaml.org,2002:merge"
-_VALUE_TAG = "tag:yaml.org,2002:value"
-_NULL_TAG = "tag:yaml.org,2002:null"
-_CONVERTED_TAGS = frozenset(
-    f"tag:yaml.org,2002:{name}" for name in ("bool", "int", "float", "timestamp")
-)
-
-
-def _walk(node: yaml.Node, seen: set[int], loader: yaml.SafeLoader | None = None) -> Iterator[yaml.Node]:
-    """*node* and every node under it not in *seen*, each once — an alias
-    shares its anchor's node, so a graph with aliases is neither walked
-    exponentially nor forever. With a *loader*, each mapping has its merged
-    (``<<``) entries brought in before it is walked."""
-    stack = [node]
-    while stack:
-        current = stack.pop()
-        if id(current) in seen:
-            continue
-        seen.add(id(current))
-        yield current
-        if isinstance(current, yaml.SequenceNode):
-            stack.extend(reversed(current.value))
-        elif isinstance(current, yaml.MappingNode):
-            if loader is not None:
-                loader.flatten_mapping(current)
-            for key, value in reversed(current.value):
-                stack.extend((value, key))
-
-
-def _entries(loader: yaml.SafeLoader, node: yaml.Node) -> list[tuple[yaml.Node, yaml.Node]]:
-    """The entries of mapping *node*, merged ones included."""
-    if not isinstance(node, yaml.MappingNode):
-        return []
-    loader.flatten_mapping(node)
-    return node.value
-
-
-def _read_as_written(loader: _StrDateSafeLoader, root: yaml.Node) -> None:
-    """Retag the plain scalars of the frontmatter *root* to read as the
-    strings written, leaving the nodes of question defaults typed — even a
-    default shared through an alias with another field. The tag YAML resolved
-    each one to is kept in ``loader.resolved``."""
-    typed: set[int] = set()
-    for key, questions in _entries(loader, root):
-        if key.value == "questions":
-            for _qid, declaration in _entries(loader, questions):
-                for field_key, value in _entries(loader, declaration):
-                    if field_key.value == "default":
-                        typed.update(id(node) for node in _walk(value, set()))
-    for node in _walk(root, typed, loader):
-        if isinstance(node, yaml.MappingNode):
-            for key, _value in node.value:
-                if isinstance(key, yaml.ScalarNode) and key.style is None and key.tag == _NULL_TAG:
-                    loader.resolved[key] = key.tag
-                    key.tag = _STR_TAG
-        elif isinstance(node, yaml.ScalarNode) and node.style is None and node.tag in _CONVERTED_TAGS:
-            loader.resolved[node] = node.tag
-            node.tag = _STR_TAG
-
-
-# ── Parser regex patterns ─────────────────────────────────────────
-
-# The YAML between the delimiters may be empty. The optional group is lazy
-# so that empty frontmatter is tried first: otherwise ``---``/``---`` would
-# extend to the next ``---`` rule in the body.
-FRONTMATTER_RE = re.compile(r"\A---[ \t\r]*\n(?:(.*?)\n)??---[ \t\r]*(?:\n|\Z)", re.DOTALL)
-# An ATX heading: its level and its text, which may end in a marker (split
-# off by markers.split_heading).
-HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+)$")  # the text is stripped by split_heading
-# An ATX heading as CommonMark reads it, whose text may be empty (``#``): in
-# a list item's or a block quote's content, where a heading is a block
-# (``_parse_body``). A section's heading needs text (HEADING_RE).
+# An ATX heading (CommonMark): its level, and its text, which may be empty and
+# may end in a marker (split off by markers.split_heading).
 ATX_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$")
-# A setext underline under a paragraph: ``===`` makes a level-1 heading,
-# ``---`` a level-2 one. Anywhere else, ``---`` is a thematic break.
+# An underline under a paragraph, which CommonMark reads as a heading: here it is
+# a rule after the paragraph (heading-underlined, §4.1).
 SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
 # A thematic break: three or more ``-``, ``*``, or ``_``, the same one,
 # with optional spaces or tabs between them. The runs of spaces are
@@ -252,237 +85,14 @@ RULE_RE = re.compile(r"^[ \t]*+(?:(?:-[ \t]*+){3,}|(?:\*[ \t]*+){3,}|(?:_[ \t]*+
 LIST_ITEM_RE = re.compile("^" + LIST_ITEM_PATTERN)
 # A cell of a table's delimiter row (GFM): colons mark the alignment.
 _DELIMITER_CELL_RE = re.compile(r":?-+:?")
+_CELL_END_RE = re.compile(r"(?<!\\)\|")
 
 
 # ── Internal helpers ──────────────────────────────────────────────
 
-class FrontmatterError(yaml.YAMLError, ValueError):
-    """The frontmatter cannot be read (§3.1, frontmatter-invalid-yaml): its
-    YAML is malformed, nested too deep, or a mapping of another kind (a
-    ``!!set``). A ``yaml.YAMLError`` and a ``ValueError``, as what
-    ``parse`` raised for it before. ``line`` is the file line (from
-    1) of the problem, when the YAML reader gives one (§16.9)."""
-
-    def __init__(self, message: str, line: int | None = None) -> None:
-        super().__init__(message)
-        self.line = line
-
-
-def _error_message(exc: BaseException) -> str:
-    """What is wrong in a YAML error, on one line: the reader's ``problem``
-    with its ``context`` (``expected ',' or ']', but got '<stream end>' (while
-    parsing a flow sequence)``), without the line and column it gives relative
-    to the block or the snippet under them, the file line being the
-    diagnostic's (``_error_line``)."""
-    problem = getattr(exc, "problem", None) or getattr(exc, "reason", None)
-    if isinstance(exc, yaml.reader.ReaderError) and isinstance(exc.character, int):
-        problem = f"unacceptable character #x{exc.character:04x}: {problem}"  # as the reader words it
-    if problem:
-        context = getattr(exc, "context", None)
-        return f"{problem} ({context})" if context else str(problem)
-    text = str(exc).strip().split("\n", 1)[0] or type(exc).__name__
-    if isinstance(exc, (KeyError, ValueError)):
-        # Not the reader's: the value a tag was asked to hold (`!!bool maybe`
-        # is looked up as a key), which says little alone.
-        return f"a value its tag cannot hold: {text}"
-    return text
-
-
-def _forget_frames(exc: BaseException | None) -> None:
-    """Drop the traceback of *exc* and of what caused it: an error kept in a
-    document (#43) is data, and must not hold the frames, the loader and the
-    source of the parse that found it."""
-    seen: set[int] = set()
-    while exc is not None and id(exc) not in seen:
-        seen.add(id(exc))
-        exc.with_traceback(None)
-        exc = exc.__cause__ or exc.__context__
-
-
 def _check_frontmatter_option(on_frontmatter_error: str) -> None:
     if on_frontmatter_error not in ("raise", "keep"):
         raise ValueError(f"on_frontmatter_error must be 'raise' or 'keep', not {on_frontmatter_error!r}")
-
-
-class _Frontmatter(NamedTuple):
-    """What ``_split_frontmatter`` makes of a source: the fields of its docstring, in its order."""
-
-    not_line_editable: list[str]
-    metadata: dict[str, Any]
-    body: str
-    absent: bool
-    keys: dict[tuple[Any, ...], int]
-    error: FrontmatterError | None
-    maps: dict[str, StrippedMap]
-    repeats: tuple[Repeated, ...]
-
-
-def _no_fields(body: str, absent: bool = False, error: FrontmatterError | None = None) -> _Frontmatter:
-    """A source whose frontmatter holds no fields: *absent*, or present but empty, or unreadable (*error*). Its
-    ``keys`` are then empty, or only the opening ``---``."""
-    return _Frontmatter([], {}, body, absent, {} if absent else {(): 1}, error, {}, ())
-
-
-def _split_frontmatter(source: str, keep_error: bool = False) -> _Frontmatter:
-    """Split *source* into ``(keys not line-editable, parsed frontmatter,
-    body, absent, keys, error, maps, repeats)``; the first is read from how the YAML
-    is written, which the parsed data loses, and *keys* is where each
-    frontmatter node is (``positions.frontmatter_keys``, the opening ``---``
-    at the empty path), empty without frontmatter. *maps* is what the model made of
-    the entries of ``translations`` and ``field_types`` (``positions.read_maps``, #126), and
-    *repeats* the keys of every other mapping that a later key replaces (``positions.repeated_keys``,
-    #131). The frontmatter is
-    *absent* when no closed ``---`` block opens the source, or when the
-    block's YAML is a scalar or a list rather than a mapping of fields: then
-    its ``---`` lines are thematic breaks, and the whole source is body. A
-    block that is empty or holds only comments is present and empty. A block
-    whose YAML cannot be read (frontmatter-invalid-yaml, §16.6) raises
-    ``FrontmatterError``, or, with *keep_error*, is returned as *error*
-    (None otherwise): the block is still the frontmatter, empty and not
-    absent, with only its opening ``---`` in *keys*, and the rest is the
-    body, so that it can be validated (#43)."""
-    match = FRONTMATTER_RE.match(source)
-    if not match:
-        return _no_fields(source, absent=True)
-    block = match.group(1) or ""
-    loader = None
-    try:
-        # Inside the try: a character YAML does not allow fails the reader here.
-        loader = _StrDateSafeLoader(block)
-        node = loader.get_single_node()
-        if node is None:
-            return _no_fields(source[match.end():])
-        if not isinstance(node, yaml.MappingNode):
-            return _no_fields(source, absent=True)
-        if node.tag != "tag:yaml.org,2002:map":
-            # A mapping tagged as something else (!!set, a flow !!omap) is
-            # meant as frontmatter, but holds no fields. (A block !!omap is
-            # a sequence: not frontmatter.)
-            raise FrontmatterError(
-                "Frontmatter must be a YAML mapping of fields.", _file_line(block, node.start_mark.index)
-            )
-        # Keys merged into the root count, but each entry is judged as
-        # written, before merges inside it reorder its keys.
-        loader.flatten_mapping(node)
-        # The YAML starts on the line after the opening `---` (line 1).
-        breaks = line_breaks(block)
-        keys = {(): 1, **frontmatter_keys(node, breaks, 2)}
-        stripped = stripped_nodes(node)
-        written = written_maps(node, block, breaks, 2, stripped, loader)
-        not_line_editable = _not_line_editable(node)
-        _read_as_written(loader, node)
-        metadata = loader.construct_document(node)
-        # After the nodes are read as written: the maps are judged as the model reads them.
-        maps = read_maps(written, loader.construct_object, metadata, loader.resolved)
-        # Every mapping reached has been flattened by now: by `_read_as_written`, by the reader's recursion into a
-        # `<<` source, or when it was built. `translations` and `field_types` are `read_maps`'s.
-        repeats = repeated_keys(
-            node,
-            block,
-            breaks,
-            2,
-            loader.construct_object,
-            loader.merges,
-            loader.resolved,
-            set(stripped.values()),
-            loader.alias_keys,
-            loader.merge_keys,
-        )
-    except FrontmatterError as exc:
-        if not keep_error:
-            raise
-        _forget_frames(exc)
-        return _no_fields(source[match.end():], error=exc)
-    except (yaml.YAMLError, ValueError, KeyError, RecursionError) as exc:
-        # What the YAML says, not a fault of this parser: malformed YAML, a
-        # value its tag cannot hold (an integer too long to convert; a
-        # `!!bool maybe`, which PyYAML looks up as a key), or nesting deeper
-        # than the YAML reader goes.
-        error = FrontmatterError(_error_message(exc), _error_line(exc, block, loader))
-        if not keep_error:
-            raise error from exc
-        error.__cause__ = exc  # as `raise ... from` sets it
-        _forget_frames(error)
-        return _no_fields(source[match.end():], error=error)
-    finally:
-        if loader is not None:
-            loader.dispose()
-    if "questions" in metadata and metadata["questions"] is None:
-        metadata["questions"] = {}  # a `questions:` key left empty is still declared (§15.1)
-    return _Frontmatter(not_line_editable, metadata, source[match.end():], False, keys, None, maps, repeats)
-
-
-def _file_line(block: str, index: int) -> int:
-    """The file line of character *index* of the frontmatter's YAML *block*,
-    which starts on line 2 (after the opening ``---``): a mark's ``index``, not
-    its ``line``, which counts the line ends YAML knows and the format does not
-    (``positions.line_breaks``). One lookup, so counted in place."""
-    return block.count("\n", 0, index) + 2
-
-
-def _error_line(exc: BaseException, block: str, loader: _StrDateSafeLoader | None) -> int:
-    """The file line of a YAML error in the frontmatter *block*: where the
-    problem is — or, for a quoted scalar or a flow collection left open, where
-    it opens, which the problem is only found far past. An error that names no
-    place is where the *loader* was: at the node it was constructing (a value
-    its tag cannot hold) or, for nesting too deep to read, at where the nesting
-    starts."""
-    context = getattr(exc, "context", None) or ""
-    context_mark = getattr(exc, "context_mark", None)
-    problem_mark = getattr(exc, "problem_mark", None)
-    opened = context_mark is not None and ("quoted" in context or "flow" in context)
-    mark = context_mark if opened else problem_mark or context_mark
-    if mark is not None:
-        return _file_line(block, mark.index)
-    if isinstance(exc, yaml.reader.ReaderError) and isinstance(exc.position, int):
-        return _file_line(block, exc.position)  # the reader names a character
-    if loader is not None and loader.constructing is not None:
-        return _file_line(block, loader.constructing.start_mark.index)
-    if loader is not None and isinstance(exc, RecursionError) and loader.marks:
-        # Where the nesting starts: the outermost open collection below the root
-        # mapping (the value of a top-level key), not the innermost, which is
-        # wherever the stack and the recursion limit left the reader.
-        return _file_line(block, loader.marks[min(1, len(loader.marks) - 1)].index)
-    return 1
-
-
-def _has_flow_style(node: yaml.Node) -> bool:
-    """True if *node* or anything under it has entries written in YAML flow
-    style. An empty ``{}`` or ``[]`` has none to edit."""
-    return any(
-        isinstance(inner, (yaml.MappingNode, yaml.SequenceNode))
-        and inner.flow_style
-        and bool(inner.value)
-        for inner in _walk(node, set())
-    )
-
-
-def _not_line_editable(root: yaml.Node) -> list[str]:
-    """The keys among ``questions`` and ``attachments`` that are not written
-    as §15.2 requires for assembly to edit them line by line: in YAML block
-    style, and each attachment entry beginning with ``id``. *root* is the
-    frontmatter's YAML node. A key with no entries is not reported."""
-    if not isinstance(root, yaml.MappingNode):
-        return []
-    keys: list[str] = []
-    for key, value in root.value:
-        if key.value == "questions" and _has_flow_style(value):
-            keys.append("questions")
-        elif (
-            key.value == "attachments"
-            and isinstance(value, yaml.SequenceNode)
-            and (
-                _has_flow_style(value)
-                or any(
-                    not isinstance(entry, yaml.MappingNode)
-                    or not entry.value
-                    or entry.value[0][0].value != "id"
-                    for entry in value.value
-                )
-            )
-        ):
-            keys.append("attachments")
-    return keys
 
 
 def _is_lazy_line(line: str) -> bool:
@@ -491,9 +101,8 @@ def _is_lazy_line(line: str) -> bool:
     the list item or block quote whose paragraph it continues — a table's
     row included, whose delimiter row must be in the container (GFM). Any
     list item marker is taken to start a list, as this parser has always
-    read them; a lone HTML tag, which cannot interrupt a
-    paragraph, starts an HTML block where the line leaves its container
-    (cmark-gfm). A line indented four or more columns starts none: indented
+    read them; a lone HTML tag starts no block, since it cannot interrupt a
+    paragraph. A line indented four or more columns starts none: indented
     code cannot interrupt a paragraph."""
     if indent_width(line) >= 4:
         return bool(line.strip(" \t"))
@@ -503,7 +112,7 @@ def _is_lazy_line(line: str) -> bool:
         and not ATX_HEADING_RE.match(line)
         and not RULE_RE.match(line)
         and not LIST_ITEM_RE.match(line)
-        and html_block_opening(line) is None
+        and html_block_opening(line, in_paragraph=True) is None
         and not line.lstrip(" \t").startswith(">")
     )
 
@@ -863,8 +472,8 @@ class _Quote:
             self.paragraph = False
             self._columns = outer + marks
         elif (
-            # A lone tag cannot interrupt the paragraph the line is in, when it starts no item.
-            html := html_block_opening(body, in_paragraph=was and inside and quote is None and not column)
+            # A lone tag cannot interrupt a paragraph, when it starts no item.
+            html := html_block_opening(body, in_paragraph=was and not column)
         ) is not None:
             (marker,) = html
             if marker is None or not marker.search(body):
@@ -935,7 +544,7 @@ def _read_quote(lines: list[str], index: int) -> tuple[int, list[str], bool]:
             text = line.strip(" \t")
             if indent_width(line) >= 4 or _delimiter_row(line) is not None or SETEXT_UNDERLINE_RE.match(line):
                 for earlier in content[measured:]:
-                    widest = max(widest, len(_CONTAINER_PREFIX_RE.match(earlier).group(0))) if earlier.strip(" \t") else 0
+                    widest = max(widest, len(CONTAINER_PREFIX_RE.match(earlier).group(0))) if earlier.strip(" \t") else 0
                 measured = len(content)
                 text = " " * (widest + 4) + text
         else:
@@ -1339,9 +948,9 @@ def _scan_list(
             reach = offset if marker else shift  # the items nested on the first line that the block is in
             fence_column = content_indent + reach if reach else 0
             # So may raw HTML, which runs to its end or its item's (a lone
-            # tag cannot interrupt the item's paragraph, CommonMark).
+            # tag cannot interrupt a paragraph, also one that it only lazily continues, CommonMark).
             opened = None if fence or (marker and first_code) else html_block_opening(
-                body, in_paragraph=in_paragraph and not marker
+                body, in_paragraph=(in_paragraph or was_open) and not marker
             )
             if opened is not None and (opened[0] is None or not opened[0].search(body)):
                 # (the block of a line short of the current item is its container's: the outer item that the line reaches)
@@ -1413,7 +1022,7 @@ def _scan_list(
 
 # The markers and indentation that open a line inside list items and block
 # quotes, whose tabs stand for the columns they reach.
-_CONTAINER_PREFIX_RE = re.compile(r"(?:[ \t]*(?:(?:[-*+]|[0-9]{1,9}[.)])(?=[ \t]|$)|>))*[ \t]*")
+CONTAINER_PREFIX_RE = re.compile(r"(?:[ \t]*(?:(?:[-*+]|[0-9]{1,9}[.)])(?=[ \t]|$)|>))*[ \t]*")
 
 
 def _expand_prefix(line: str) -> str:
@@ -1423,7 +1032,7 @@ def _expand_prefix(line: str) -> str:
     it did in place."""
     if "\t" not in line:
         return line
-    prefix = _CONTAINER_PREFIX_RE.match(line).group(0)
+    prefix = CONTAINER_PREFIX_RE.match(line).group(0)
     return prefix.expandtabs(4) + line[len(prefix):] if "\t" in prefix else line
 
 
@@ -1526,19 +1135,6 @@ def _split_row(line: str) -> list[str]:
 _ALIGNMENTS = {(True, False): "left", (False, True): "right", (True, True): "center", (False, False): ""}
 
 
-def _row_width_end(line: str, width: int) -> int:
-    """Where the first *width* cells of table row *line* end (``_split_row``):
-    at the pipe after them, or the line's end. GFM drops the cells past the
-    header's width."""
-    pos = len(line) - len(line.lstrip(" \t"))
-    pos += line.startswith("|", pos)
-    count = 0
-    for at in range(pos, len(line)):
-        if line[at] == "|" and line[at - 1:at] != "\\":
-            count += 1
-            if count == width:
-                return at
-    return len(line)
 
 
 def _delimiter_row(line: str) -> list[str] | None:
@@ -1562,7 +1158,7 @@ def _continues_table(line: str) -> bool:
         not is_blank(line)
         and indent_width(line) <= 3
         and not FENCE_OPEN_RE.match(line)
-        and not HEADING_RE.match(line)
+        and not ATX_HEADING_RE.match(line)
         and not line.lstrip(" \t").startswith(">")
         and html_block_opening(line) is None
         and not RULE_RE.match(line)
@@ -1589,20 +1185,21 @@ def _parse_table(lines: list[str], index: int) -> tuple[Block, int] | None:
     block's start (``_continues_table``); a row's outer pipes are optional
     (GFM). The caller makes sure the header is a paragraph line, no other
     block's start — as paragraph text, it may be indented any amount. A body row is padded with
-    empty cells or cut to the header's width, as GFM renders it. Each
+    empty cells to the header's width; one with more cells keeps them, although
+    GFM leaves them out (table-excess-cells, §9.1). Each
     column's alignment comes from its delimiter cell.
     """
     if index + 1 >= len(lines) or is_blank(lines[index]):
         return None
     delimiters = _delimiter_row(lines[index + 1])
     headers = _split_row(lines[index])
-    if delimiters is None or not headers or len(delimiters) != len(headers):
-        return None
+    if delimiters is None or not headers or len(delimiters) != len(headers) or not _CELL_END_RE.search(lines[index]):
+        return None  # (both rows hold an unescaped ``|``, §9.1)
     align = [_ALIGNMENTS[cell.startswith(":"), cell.endswith(":")] for cell in delimiters]
     rows: list[list[str]] = []
     end = index + 2
     while end < len(lines) and _continues_table(lines[end]):
-        cells = _split_row(lines[end])[: len(headers)]
+        cells = _split_row(lines[end])
         rows.append(cells + [""] * (len(headers) - len(cells)))
         end += 1
     return Block(kind="table", headers=headers, rows=rows, align=align), end
@@ -1615,16 +1212,15 @@ def _parse_paragraph(paragraph: str) -> Block:
     # Directives are lifted into block fields only when the serializer writes
     # back an equivalent directive — the same values, with spacing and quoting
     # normalized. Anything else stays paragraph text so the validator sees the
-    # source: emphasis-wrapped or single-quoted terms
-    # (def-emphasis / def-single-quote-ambiguous) and a {{def:}} with
+    # source: emphasis-wrapped terms (def-emphasis) and a {{def:}} with
     # parameters or malformed arguments. The definition is still collected
     # from the paragraph by collect_definitions.
-    lexed = lex(stripped)
+    lexed = scan(stripped)
     if any(d.name in ("placeholder", "choose") for d in lexed.directives):
-        # Text around a blank or choice is checked against it (§15.7.3), so
+        # Text around a blank or choice is checked against it (§T7.3), so
         # the paragraph is kept whole.
         return Block(kind="paragraph", text=stripped)
-    anchors = find_definition_anchors(stripped, lexed=lexed)
+    anchors = find_definition_anchors(stripped, found=lexed)
     if anchors and _is_liftable_definition(anchors[0], stripped, lexed.directives):
         anchor = anchors[0]
         return Block(
@@ -1667,7 +1263,7 @@ def _is_liftable_definition(
     """True if the definition block fields hold *anchor* without loss: it
     leads the paragraph, with a plain quoted term and a bare or omitted id.
     A term holding a directive stays paragraph text, where it is checked
-    (def-term-variable, §15.5); *directives* are the paragraph's.
+    (def-term-variable, §7.2); *directives* are the paragraph's.
 
     The serializer writes a non-empty term in straight double quotes, so only
     a paragraph that begins exactly that way keeps its term and delimiters.
@@ -1696,10 +1292,9 @@ def _first_liftable(directives: list[Directive], name: str) -> Directive | None:
             directive.name == name
             and not directive.malformed
             and directive.positional
-            and not directive.duplicates
             and not directive.unknown_params()
             # Block fields hold "" for an absent parameter, so an explicitly
-            # empty one (label=) would be dropped on serialization.
+            # empty one (label="") would be dropped on serialization.
             and all(directive.params.values())
             and not directive.curly_quoted()
         ):
@@ -1753,10 +1348,10 @@ def _may_interrupt(line: str, marker: re.Match[str] | ItemMarker) -> bool:
     return not blank and (number is None or int(number) == 1)
 
 
-def _paragraph_end(lines: list[str], index: int, lazy: bool, *, headings: bool = True) -> tuple[int, int]:
+def _paragraph_end(lines: list[str], index: int, lazy: bool) -> tuple[int, int]:
     """Return ``(end, setext_level)`` for the paragraph starting at
     ``lines[index]``. *setext_level* is 1 or 2 when the paragraph is the text
-    of a setext heading, whose underline is ``lines[end - 1]``, else 0.
+    of an underlined paragraph, whose underline is ``lines[end - 1]``, else 0.
 
     A paragraph ends at a blank line or at a block that can interrupt it
     (CommonMark): a fence, an ATX heading, a block quote, an HTML block of
@@ -1764,16 +1359,14 @@ def _paragraph_end(lines: list[str], index: int, lazy: bool, *, headings: bool =
     other than a setext underline, or a list item (an ordered one only when
     numbered 1), none of them indented four or more columns. A *lazy* paragraph continues a
     list, block quote, or table (no blank line between), so it cannot be
-    setext text: ``---`` under it is a rule. Without *headings* (a list
-    item's or a quote's content), an ATX heading may be empty (``#``).
+    setext text: ``---`` under it is a rule.
     """
-    atx = HEADING_RE if headings else ATX_HEADING_RE
     end = index + 1
     while end < len(lines) and not is_blank(lines[end]):
         line = lines[end]
         if (
             FENCE_OPEN_RE.match(line)
-            or atx.match(line)
+            or ATX_HEADING_RE.match(line)
             or (line.lstrip(" \t").startswith(">") and indent_width(line) <= 3)
             or HTML_BLOCK_START_RE.match(line)
             or _starts_interrupting_item(line)
@@ -1816,7 +1409,7 @@ _Heading = tuple[str, Marker, int]  # title, marker, level
 @dataclass(slots=True)
 class _HeadingSpan:
     """Where a heading lies in the body: lines ``[start, end)``, and the
-    line its marker is on (an ATX line, or a setext heading's last text
+    line its marker is on (an ATX line, or an underlined paragraph's last text
     line)."""
 
     start: int
@@ -1850,14 +1443,11 @@ class _ItemSpan:
 class _Layout:
     """Where the parser found each heading and block of a body
     (``_parse_body``), for tools that edit the source as written, such as
-    assembly (§15.7): the same walk that builds the model records it."""
+    assembly (§T7): the same walk that builds the model records it."""
 
     preamble: list[_BlockSpan] = field(default_factory=list)
     sections: list[tuple[_HeadingSpan, list[_BlockSpan]]] = field(default_factory=list)
 
-    def containers(self) -> list[list[_BlockSpan]]:
-        """The preamble's blocks, then each section's."""
-        return [self.preamble, *(blocks for _heading, blocks in self.sections)]
 
     @property
     def headings(self) -> list[_HeadingSpan]:
@@ -1877,7 +1467,7 @@ def _parse_body(
 ) -> tuple[list[Block], list[tuple[_Heading, list[Block]]]]:
     """Parse body lines into the preamble's blocks (§4.4) and the sections'.
 
-    Headings (ATX and setext, §4.1) and blocks are recognized in one pass, so
+    Headings (§4.1) and blocks are recognized in one pass, so
     a fenced code block (§11.4) or an HTML block (§8.6) is literal
     everywhere: no line inside one is a heading or starts another block.
     *layout*, when given, receives where each heading and block lies, as
@@ -1885,8 +1475,7 @@ def _parse_body(
     lines are in (``_parse_list``).
 
     Without *headings*, the lines are a list item's or a block quote's
-    content (``_parse_list``, ``quote_content``): a heading there, ATX or
-    setext, is a ``heading`` block, not a section, and a paragraph's
+    content (``_parse_list``, ``quote_content``): a heading there is a ``heading`` block, not a section, and a paragraph's
     directives stay in its text.
 
     With *tidy*, the blocks come out as a document holds them: the text of a
@@ -1926,7 +1515,7 @@ def _parse_body(
                 spans.append(_BlockSpan("code", offset + start, offset + index))
             continue
         opening = FENCE_OPEN_RE.match(line)
-        atx = HEADING_RE.match(line) if headings else None
+        atx = ATX_HEADING_RE.match(line) if headings else None
         marker = LIST_ITEM_RE.match(line)
         if interrupting_table and indent_width(line) >= 4:
             # The header row, four columns in or more, where no other block
@@ -1941,7 +1530,7 @@ def _parse_body(
             lazy = False
         elif atx:
             hashes, text = atx.groups()
-            heading = (*split_heading(text), len(hashes))
+            heading = (*split_heading(_atx_text(text or "")), len(hashes))
             index += 1
         elif not headings and (inner := ATX_HEADING_RE.match(line)):
             # In an item or a quote, a heading is no section (§4.1): a block
@@ -1958,6 +1547,11 @@ def _parse_body(
             end, quoted, open_paragraph = _read_quote(lines, index)
             raw = "\n".join(quoted)
             blocks.append(Block(kind="quote", text=normalise_text("quote", raw) if tidy else raw))
+            if headings and is_drafting_marker(quoted[0]):
+                blocks[-1].lazy_lines = [
+                    number for number, source in enumerate(lines[index:end])
+                    if source.lstrip(" \t")[:1] != ">" or indent_width(source) >= 4
+                ]
             index = end
             # The quote took every line it could continue; a paragraph after
             # it is lazy only if the quote's is still open.
@@ -1980,8 +1574,8 @@ def _parse_body(
             blocks.append(block)
             lazy = True
         else:
-            end, setext_level = _paragraph_end(lines, index, lazy, headings=headings)
-            text_end = end - 1 if setext_level else end  # a setext heading's underline is not text
+            end, setext_level = _paragraph_end(lines, index, lazy)
+            text_end = end - 1 if setext_level else end  # an underlined paragraph's underline is not text
             # The link reference definitions the paragraph opens with are
             # blocks of their own (§4.7, #92); what is left of it is the
             # paragraph, or the heading's text.
@@ -1992,16 +1586,17 @@ def _parse_body(
                 index += definition.lines
             start = index  # what is left of the paragraph, or the heading's text, starts here
             if index < text_end:
+                # Its lines, line breaks kept (hard ones among them).
+                text = paragraph_text(lines[index:text_end])
+                blocks.append(_parse_paragraph(text) if headings else Block(kind="paragraph", text=text))
                 if setext_level:
-                    text = " ".join(part.strip(" \t") for part in lines[index:text_end])
-                    if headings:
-                        heading = (*split_heading(text), setext_level)
-                    else:
-                        blocks.append(Block(kind="heading", text=text, level=setext_level))
-                else:
-                    # Its lines, line breaks kept (hard ones among them).
-                    text = paragraph_text(lines[index:end])
-                    blocks.append(_parse_paragraph(text) if headings else Block(kind="paragraph", text=text))
+                    # An underline makes no heading: the text above it stays a
+                    # paragraph, and it is a rule after it (§4.1).
+                    if spans is not None:
+                        spans += [_BlockSpan("link_definition", offset + at, offset + stop) for at, stop in peeled]
+                        spans.append(_BlockSpan(blocks[-1].kind, offset + start, offset + text_end))
+                    blocks.append(Block(kind="rule"))
+                    start, count, peeled = text_end, len(blocks) - 1, []
                 index = end
             # Else the definitions were all of it. With an underline below
             # them there is no heading (cmark): the loop reads that line as
@@ -2014,7 +1609,7 @@ def _parse_body(
             for first, last in peeled:
                 spans.append(_BlockSpan("link_definition", offset + first, offset + last))
             if heading is not None:
-                marker_line = start if atx else index - 2  # a setext heading's last text line
+                marker_line = start
                 spans = []
                 layout.sections.append((_HeadingSpan(start, index, heading[2], marker_line), spans))
             elif len(blocks) > count + len(peeled):
@@ -2028,6 +1623,7 @@ def _parse_body(
 
 # ── Public API ────────────────────────────────────────────────────
 
+@lru_cache(maxsize=512)
 def quote_content(text: str, depth: int = 0) -> tuple[tuple[Block, ...], tuple[_BlockSpan, ...]]:
     """The blocks a block quote holds whose content is *text* — a quote
     block's text, one line per source line (``_read_quote``) — each with
@@ -2035,23 +1631,7 @@ def quote_content(text: str, depth: int = 0) -> tuple[tuple[Block, ...], tuple[_
     a heading is a ``heading`` block, not a section, and no directive is
     lifted into block fields. *depth*:
     how many list items and quotes the content is in (``_parse_list``).
-    Cached, as the validator reads a quote's blocks more than once: the
-    blocks are shared, not to be changed. Not while the definitions are read as another
-    reading than the specification's (``markdown.definitions_read_as``): the cache neither
-    gives nor keeps what is read so."""
-    if link_definitions_reading() is not Reading.SPEC:
-        return _read_quote_content(text, depth)
-    return _cached_quote_content(text, depth)
-
-
-@lru_cache(maxsize=512)
-def _cached_quote_content(text: str, depth: int) -> tuple[tuple[Block, ...], tuple[_BlockSpan, ...]]:
-    return _read_quote_content(text, depth)
-
-
-def _read_quote_content(text: str, depth: int = 0) -> tuple[tuple[Block, ...], tuple[_BlockSpan, ...]]:
-    """``quote_content`` uncached: blocks of its own each time, which no
-    other caller holds."""
+    Cached: the blocks are shared, not to be changed."""
     layout = _Layout()
     blocks, _sections = _parse_body(text.split("\n"), layout, headings=False, depth=depth, tidy=False)
     return tuple(blocks), tuple(layout.preamble)
@@ -2076,7 +1656,38 @@ def quote_blocks(block: Block, *, depth: int = 0, quotes: int | None = None) -> 
         return [Block(kind="paragraph", text=block.text)] if block.text.strip() else []
     # Read again rather than deep-copied from the cache: a copy recurses once
     # per nesting level, and fails on a list nested near MAX_LIST_DEPTH.
-    return list(_read_quote_content(block.text, depth + 1)[0])
+    return list(quote_content.__wrapped__(block.text, depth + 1)[0])
+
+
+def is_drafting_note(quote: Block) -> bool:
+    """True if block *quote* is a block quote that is a drafting note: its
+    first line is exactly ``[!DRAFTING]``, letters in any case (§T6)."""
+    return quote.kind == "quote" and is_drafting_marker(quote.text.split("\n", 1)[0].strip())
+
+
+def drafting_note_blocks(quote: Block, *, depth: int = 0, quotes: int | None = None) -> list[Block]:
+    """The blocks of drafting note *quote* without its ``[!DRAFTING]`` marker
+    line (§T6), as ``quote_blocks`` reads the note's content: fresh blocks.
+    The marker starts the first paragraph or heading, and is cut from it,
+    the block going when nothing else is in it; where it does not (a marker
+    line indented as code), the note is what is written after its first
+    line. *depth* and *quotes*: as in ``quote_blocks``; past it the note is one paragraph
+    of its text after the first line, as written. Raises ``ValueError`` for a
+    block that is not a drafting note (``is_drafting_note``)."""
+    if not is_drafting_note(quote):
+        raise ValueError("not a drafting note")
+    if (depth if quotes is None else quotes) >= MAX_QUOTE_DEPTH:
+        text = quote.text.partition("\n")[2]
+        return [Block(kind="paragraph", text=text)] if text.strip() else []
+    blocks = quote_blocks(quote, depth=depth, quotes=quotes)
+    first = blocks[0] if blocks else None
+    if first is None or first.kind not in ("paragraph", "heading") or not first.text.upper().startswith(DRAFTING_MARKER):
+        return quote_blocks(Block(kind="quote", text=quote.text.partition("\n")[2]), depth=depth, quotes=quotes)
+    rest = first.text[len(DRAFTING_MARKER):].lstrip()
+    if not rest:
+        return blocks[1:]
+    first.text = rest
+    return blocks
 
 
 def parse_item_content(text: str) -> list[Block]:
@@ -2143,8 +1754,11 @@ def parse(
     written = source or ""
     source = LINE_ENDING_RE.sub("\n", written.removeprefix("\ufeff"))
     _check_frontmatter_option(on_frontmatter_error)
-    front = _split_frontmatter(source, keep_error=on_frontmatter_error == "keep")
-    lines = front.body.split("\n")
+    front = read_frontmatter(source)
+    if front is not None and front.error is not None and on_frontmatter_error == "raise":
+        raise front.error
+    body = source if front is None else source[front.end:]
+    lines = body.split("\n")
     if lines[-1] == "":
         lines.pop()  # the last line's ending, not a line
     layout = _Layout()
@@ -2152,10 +1766,10 @@ def parse(
     # The blocks are built as they stand (``normalise_text``, ``normalise_field``): the same
     # normalisation as ``document_from_dict``, without building them twice (#110).
     document = Document(
-        metadata=metadata_from_dict(front.metadata or {}),
+        metadata=metadata_from_dict({} if front is None else front.root.plain(), source=True),
         sections=[
             Section(
-                title=normalise_title(title),
+                title=title,
                 level=level,
                 # An omitted identifier stays empty: the validator generates
                 # it (§5.3, §5.5), knowing which headings can appear together.
@@ -2168,18 +1782,15 @@ def parse(
         filename=normalise_field(filename),
         preamble=preamble,
     )
-    document.metadata.not_line_editable = front.not_line_editable
-    document.metadata.frontmatter_absent = front.absent
-    document.frontmatter_error = front.error
+    document.metadata.frontmatter_absent = front is None
+    document.frontmatter_error = None if front is None else front.error
     document.source_map = SourceMap(
         lines=source.split("\n"),
-        body_start=source.count("\n", 0, len(source) - len(front.body)),
-        keys=front.keys,
-        maps=front.maps,
-        repeats=front.repeats,
-        metadata_seen=metadata_fields_snapshot(document.metadata, front.repeats) if front.repeats else {},
+        body_start=source.count("\n", 0, len(source) - len(body)),
+        frontmatter=front,
         layout=layout,
         shape=document_shape(document),
+        content=document_content(document),
         starts=None if written == source else written_line_starts(written),
     )
     return document
@@ -2223,7 +1834,7 @@ def iter_document_directives(document: Document) -> Iterator[DirectiveLocation]:
             if lifted and fragment == before:
                 yield from _lifted_directive(section, index, block)
                 lifted = False
-            for directive in lex(text).directives:
+            for directive in iter_directives(text):
                 yield DirectiveLocation(section, index, fragment, directive)
         if lifted:
             yield from _lifted_directive(section, index, block)
@@ -2249,14 +1860,14 @@ def _lifted_directive(section: int | None, index: int, block: Block) -> Iterator
     except ValueError:
         source = ""
     # The last: a term written before a ``{{def:}}`` may hold directives itself.
-    found = [directive for directive in lex(source).directives if directive.name == name]
+    found = [directive for directive in iter_directives(source) if directive.name == name]
     if found:
         directive = found[-1]
     else:
         positional = block.definition_id if block.kind == "definition" else block.target
         params = {"label": block.label} if block.kind == "term" and block.label else {}
         directive = Directive(
-            name=name, positional=positional or None, params=params, duplicates=(), malformed="",
+            name=name, positional=positional or None, params=params, malformed="",
             start=0, end=0, source="",
         )
     yield DirectiveLocation(section, index, None, directive)

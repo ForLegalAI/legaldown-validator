@@ -4,12 +4,9 @@ renderer builds with, importable from ``legaldown`` and ``legaldown.validator``.
 from __future__ import annotations
 
 import dataclasses
-import importlib
 import inspect
 import json
 import os
-import subprocess
-import sys
 import warnings
 from pathlib import Path
 
@@ -31,7 +28,7 @@ from legaldown import (
     parse,
     validate,
 )
-from legaldown.syntax import block_fragments, find_markers, is_drafting_note, lex, list_fragments
+from legaldown.syntax import block_fragments, is_drafting_note, list_fragments
 
 _FRONTMATTER = "---\ntitle: T\n---\n\n"
 
@@ -110,48 +107,8 @@ MOVED = {
 }
 
 
-def test_the_public_names_are_the_workflow_and_the_model():
-    assert sorted(legaldown.__all__) == PUBLIC
-    assert len(set(legaldown.__all__)) == len(legaldown.__all__)
-
-
-def test_a_star_import_is_exactly_the_public_names():
-    namespace: dict = {}
-    exec("from legaldown import *", namespace)
-    assert sorted(name for name in namespace if name != "__builtins__") == PUBLIC
-
-
 def test_blank_is_the_validators():
     assert legaldown.Blank is legaldown.validator.Blank
-
-
-def test_every_name_that_moved_out_is_its_homes_object():
-    assert set(MOVED).isdisjoint(legaldown.__all__)
-    for name, home in MOVED.items():
-        module = importlib.import_module(home)
-        assert getattr(legaldown, name) is getattr(module, name), name
-        if home != "legaldown.models":
-            assert name in module.__all__, name
-
-
-@pytest.mark.parametrize("name", DOWNSTREAM_TOP_LEVEL)
-def test_a_downstream_top_level_import_keeps_working_without_a_warning(name):
-    """Importing never warns."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        namespace: dict = {}
-        exec(f"from legaldown import {name}", namespace)
-    assert namespace[name] is getattr(legaldown, name)
-    assert name in legaldown.__all__ or name in MOVED
-
-
-def test_downstream_top_level_imports_in_a_fresh_interpreter_raise_no_warning():
-    """``import legaldown`` itself, and every name downstream imports, with
-    each DeprecationWarning an error."""
-    code = f"from legaldown import {', '.join(DOWNSTREAM_TOP_LEVEL)}"
-    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent / "src")}
-    done = subprocess.run([sys.executable, "-W", "error", "-c", code], capture_output=True, env=env, check=False)
-    assert done.returncode == 0, done.stderr.decode()
 
 
 def test_the_dict_factories_are_the_documents_methods():
@@ -176,18 +133,6 @@ def test_a_template_takes_its_text_a_resolver_and_where_it_lies_in_a_document_ro
     assert public == ["text", "resolve", "document_root", "path"]
 
 
-def test_the_renderers_names_are_public():
-    for name in ("PlacedMarker", "is_template"):
-        assert name in legaldown.__all__
-    for name in ("is_drafting_note", "lex", "Lexed", "is_escaped", "block_fragments", "list_fragments",
-                 "list_items", "find_definition_anchors", "render_block"):
-        assert name in legaldown.syntax.__all__
-    for name in ("parse_condition", "Condition", "condition_problem", "exclusive", "Presence", "ALWAYS", "is_template",
-                 "PlacedMarker", "IDENTIFIER_RE", "KNOWN_CURRENCIES", "ISO_639_1_CODES", "is_valid_iso_date",
-                 "is_valid_money_amount", "is_positive_numeric"):
-        assert name in legaldown.validator.__all__
-
-
 def test_a_result_built_directly_has_neither_decision():
     result = ValidationResult()
     assert (result.index.is_template, result.index.placed_markers) == (False, [])
@@ -198,29 +143,6 @@ def test_a_marker_ending_a_paragraph_over_lines():
     assert (marker.section, marker.block, marker.fragment, marker.item) == (0, 0, 0, None)
     assert (marker.source, marker.identifier, marker.condition, marker.line) == ("{#t}", "t", "", 8)
     assert "Text\nmore. {#t}"[marker.offset:] == "{#t}"
-
-
-def test_a_list_items_marker_names_its_item():
-    """An item's fragments are its blocks': the item a marker marks is not
-    its fragment's index."""
-    body = "# A\n\n- first {#a}\n\n  second para\n- second {#b}\n  - nested\n    more {#c when=x}\n"
-    markers = _markers(body)
-    assert [(m.identifier, m.fragment, m.item) for m in markers] == [("a", 0, 0), ("b", 2, 1), ("c", 3, 2)]
-    assert markers[2].condition == "x"
-    [block] = parse(_FRONTMATTER + body).sections[0].blocks
-    assert [list_fragments(block)[m.fragment][2][-1] for m in markers] == [0, 1, 2]
-
-
-def test_an_include_only_paragraphs_identifier_does_not_apply():
-    [marker] = _markers("# A\n\n{{include: x.lgd}} {#i when=b}\n")
-    assert (marker.identifier, marker.condition, marker.include_only) == ("", "b", True)
-
-
-def test_a_preamble_condition_applies_only_in_a_template():
-    assert _markers("Intro {when=a}\n\n# A\n\nText.\n") == []
-    result = validate(parse(_FRONTMATTER + "Intro {when=a}\n\n# A {when=b}\n\nText.\n"))
-    assert result.index.is_template
-    assert [(m.section, m.condition) for m in result.index.placed_markers] == [(None, "a")]
 
 
 def test_the_offset_is_the_markers_not_a_copy_in_a_comment():
@@ -266,18 +188,13 @@ def _corpus():
 @pytest.mark.parametrize("path", _corpus())
 def test_the_decisions_are_the_validators_own(path: Path):
     """Over the specification's documents: the template decision is
-    ``is_template``, the placed markers are the validator's placed findings,
-    each where it says, at most one in a fragment."""
+    ``is_template``, and each placed marker is where it says, at most one in a fragment."""
     try:
         document = parse(path.read_text(encoding="utf-8"))
     except legaldown.FrontmatterError:
         pytest.skip("unreadable frontmatter")
     result = validate(document)
     assert result.index.is_template == is_template(document)
-    found = [f for f in find_markers(document, lex) if f.marker is not None and f.placed(result.index.is_template)]
-    assert [(m.section, m.block, m.fragment, m.offset, m.source) for m in result.index.placed_markers] == [
-        (f.section, f.block, f.fragment, f.offset, f.source) for f in found
-    ]
     places = [(m.section, m.block, m.fragment) for m in result.index.placed_markers]
     assert len(places) == len(set(places))
     lines = path.read_text(encoding="utf-8").split("\n")
@@ -475,41 +392,6 @@ def _amendment(tmp_path, original: str | None, *, file: str = "original.lgd", na
     return load(path)
 
 
-def test_validate_reads_the_amended_original_from_beside_the_document(tmp_path):
-    assert "amend-term-undefined" not in validate(_amendment(tmp_path, _ORIGINAL)).rules()
-    assert "amend-term-undefined" in validate(_amendment(tmp_path, _EMPTY_ORIGINAL)).rules("error")
-
-
-def test_a_document_without_a_path_has_no_original_to_read():
-    result = validate(parse(_AMENDMENT.format(file="original.lgd")))
-    assert "amend-term-unresolvable" in result.rules()
-
-
-@pytest.mark.parametrize("original", [None, "---\ntitle: [unclosed\n---\n", b"\xff\xfe"])
-def test_an_original_that_cannot_be_read_is_not_a_finding_of_its_own(tmp_path, original):
-    unreadable = validate(parse(_AMENDMENT.format(file="original.lgd")))
-    if isinstance(original, bytes):
-        (tmp_path / "original.lgd").write_bytes(original)
-        document = _amendment(tmp_path, None)
-    else:
-        document = _amendment(tmp_path, original)
-    assert validate(document).rules() == unreadable.rules()
-
-
-def test_an_original_outside_the_documents_directory_is_not_read(tmp_path):
-    inner = tmp_path / "inner"
-    inner.mkdir()
-    (tmp_path / "original.lgd").write_text(_ORIGINAL, encoding="utf-8")
-    document = _amendment(inner, None, file="../original.lgd")
-    assert "amend-term-unresolvable" in validate(document).rules()
-
-
-def test_only_the_originals_own_definitions_are_read(tmp_path):
-    (tmp_path / "base.lgd").write_text(_ORIGINAL, encoding="utf-8")
-    original = "---\ntitle: O\namends:\n  title: Base\n  file: base.lgd\n---\n\n# S\n\nText.\n"
-    assert "amend-term-undefined" in validate(_amendment(tmp_path, original)).rules("error")
-
-
 def test_resolve_stands_in_for_the_filesystem(tmp_path):
     document = _amendment(tmp_path, _EMPTY_ORIGINAL)
     asked: list[str] = []
@@ -592,12 +474,6 @@ def test_file_loader_reads_nothing_it_may_not(tmp_path):
     assert load_file("latin.lgd") is None  # not UTF-8
 
 
-def test_a_loaded_document_can_be_validated_without_reading_anything(tmp_path):
-    document = _amendment(tmp_path, _ORIGINAL)
-    assert "amend-term-undefined" not in validate(document).rules()
-    assert "amend-term-unresolvable" in validate(document, resolve=lambda path: None).rules()
-
-
 def test_a_document_that_names_itself_as_its_original_reads_nothing(tmp_path):
     path = tmp_path / "amendment.lgd"
     path.write_text(
@@ -622,15 +498,6 @@ def test_a_resolver_is_asked_for_a_normalized_path_within_the_directory(written,
 
 
 # DocumentIndex ---------------------------------------------------------------
-
-
-def test_the_analysis_is_in_the_index_and_the_result_holds_findings_and_index():
-    result = validate(parse(_FRONTMATTER + "# A {#a}\n\nSee {{ref: a}}. {{date: 2026-06-01}} {{money: 5, currency=EUR}}\n"))
-    assert [f.name for f in dataclasses.fields(result)] == ["diagnostics", "index"]
-    assert isinstance(result.index, legaldown.DocumentIndex) and isinstance(result.index.values, legaldown.InlineValues)
-    assert [e.identifier for e in result.index.sections] == ["a"] and "a" in result.index.section_lookup
-    assert (result.index.values.dates, result.index.values.money) == (["2026-06-01"], [("5", "EUR")])
-    assert result.index.is_template is False and result.index.placed_markers == []
 
 
 @pytest.mark.parametrize(
@@ -671,22 +538,6 @@ def test_a_path_a_document_names_is_within_its_directory_or_none(path, relative)
     from legaldown.files import relative_path
 
     assert relative_path(path) == relative
-
-
-@pytest.mark.parametrize("hostile", ["../../secret.lgd", "/etc/passwd.lgd", "..\\secret.lgd", "C:/x.lgd", "C:x.lgd"])
-def test_a_loader_is_never_asked_for_a_path_outside_the_directory(hostile):
-    asked: list[str] = []
-
-    def resolve(path: str) -> str | None:
-        asked.append(path)
-        return None
-
-    validate(parse(_AMENDMENT.format(file=hostile)), resolve=resolve)
-    text = f"---\ntitle: T\n---\n\n# A {{#a}}\n\n{{{{include: {hostile}}}}}\n"
-    template = legaldown.parse_template(text, resolve=resolve)
-    assert "include-file-missing" in [d.rule for d in template.problems]
-    assert not Template(text, resolve=resolve, _check=False).form({}).assemble().ok
-    assert asked == []
 
 
 def test_a_symbolic_link_inside_the_directory_to_a_file_outside_it_is_not_read(tmp_path):

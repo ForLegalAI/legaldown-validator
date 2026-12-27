@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-SPEC_VERSION = "0.2"
+SPEC_VERSION = "0.3"
 
 _VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9]+)*")
 

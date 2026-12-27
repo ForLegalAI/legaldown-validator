@@ -13,148 +13,168 @@ analysis, and the editor glossary.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import NamedTuple
 
-from .directives import Directive, Lexed, blank_fenced_code, lex, mask_directives
-from .markdown import FENCE_OPEN_RE, DraftingNotes, is_indented_code, normalize_label
+from .directives import Directive
+from .identifiers import IDENTIFIER_RE, generate_identifier
+from .inline import Inline, decode, emphasis, is_word_space, scan, strip_space
+from .markdown import FENCE_OPEN_RE, DraftingNotes, is_indented_code
 from .models import LIST_KINDS, Block, Document, list_items
-from .validator.helpers import generate_identifier
-from .validator.patterns import IDENTIFIER_RE
 
-# ---------------------------------------------------------------------------
-# Accepted quotation-mark delimiters (spec 7.2)
-# ---------------------------------------------------------------------------
-#
-# Each entry: (open, close, name, is_single). Double-quote forms are
-# recommended; single-quote forms are accepted but flagged by the validator
-# when ambiguous with an apostrophe (U+2019). All pairs are accepted by default;
-# ``DELIMITERS_BY_LANGUAGE`` can narrow the set per document ``language``.
-
-DELIMITER_PAIRS: list[tuple[str, str, str, bool]] = [
-    ("\x22", "\x22", "straight-double", False),  # straight double
-    ("“", "”", "curly-double", False),          # left/right double
-    ("«", "»", "guillemets", False),            # << >>
-    ("»", "«", "reversed-guillemets", False),   # >> <<
-    ("„", "“", "low-high-double", False),       # low/high double
-    ("‘", "’", "curly-single", True),           # left/right single
-    ("‚", "‘", "low-high-single", True),        # low/high single
-    ("‹", "›", "single-guillemets", True),      # < >
-]
-
-# Per-language accepted delimiter names, by lowercase language code. A language with no entry
-# accepts all pairs, and so does every language today: the table is empty. ``accepted_delimiters``
-# reads a document that says no language (``""``) as English.
-DELIMITERS_BY_LANGUAGE: dict[str, list[str]] = {}
-
-
-def accepted_delimiters(language: str | None) -> list[tuple[str, str, str, bool]]:
-    """Return the delimiter pairs accepted for *language*: an empty or missing language is read
-    as ``"en"`` (§3.2 gives ``language`` no default), and a language with no entry in
-    ``DELIMITERS_BY_LANGUAGE`` accepts all pairs, which is every language while the table is empty."""
-    names = DELIMITERS_BY_LANGUAGE.get((language or "en").lower())
-    if not names:
-        return list(DELIMITER_PAIRS)
-    return [p for p in DELIMITER_PAIRS if p[2] in names]
-
-
-# Emphasis markers a defined term must not carry in source (§7.2); the term
-# is still recognized, and the validator warns (def-emphasis).
-_EMPHASIS_MARKERS = ("**", "__", "++", "*", "_")
-
-# Spacing allowed between a defined term's closing quotation mark and its
-# {{def:}} (§7.2 "spaces or tabs"), including the no-break spaces French
-# typography sets there.
-_ANCHOR_GAP = " \t\u00a0\u202f"
-
-
-def _trailing_emphasis(text: str, start: int, end: int) -> int:
-    """Length of the emphasis markers ending at *end* (not before *start*);
-    nested markers such as bold-italic ``***`` count together. An underscore
-    run preceded by a letter or digit is part of that word, not emphasis
-    (CommonMark)."""
-    length = 0
-    while True:
-        for marker in _EMPHASIS_MARKERS:
-            at = end - length - len(marker)
-            if at >= start and text.startswith(marker, at):
-                length += len(marker)
-                break
-        else:
-            break
-    at = end - length
-    if length and text[at] == "_" and at > start and text[at - 1].isalnum():
-        return 0
-    return length
+#: The quotation marks that delimit a defined term (§7.2), as (opening, closing)
+#: pairs. The set is fixed, whatever the document's language.
+DELIMITER_PAIRS: tuple[tuple[str, str], ...] = (
+    ('"', '"'), ("“", "”"), ("„", "”"), ("”", "”"), ("„", "“"), ("«", "»"), ("»", "«"),
+)
+_OPENING: dict[str, str] = {}
+for _open, _close in DELIMITER_PAIRS:
+    _OPENING[_close] = _OPENING.get(_close, "") + _open
+#: The double marks an odd number of which inside a term shows nested or mixed marks.
+DOUBLE_MARKS = "\"“”„«»"
+SINGLE_MARKS = "'‘’‚‹›"
+#: What may stand directly before an opening ``"`` or ``”``, besides whitespace.
+_BEFORE_OPENING = "([/-–—'’*_"
 
 
 @dataclass(slots=True)
 class DefinitionAnchor:
     """A ``{{def:}}`` directive and the quoted term it anchors (§7.2).
 
-    ``term`` is ``None`` when no recognized quoted span immediately precedes
-    the directive. ``start`` is the offset of the anchored span (its opening
-    quotation mark or emphasis marker), or of the directive when there is no
-    term.
+    ``term`` is the term as it would be printed, or ``None`` when no quoted span
+    precedes the directive; *problem* then says why. ``start`` is the offset of the
+    opening quotation mark, or of the directive when there is none, and *span* is
+    where the text between the marks lies.
     """
 
     directive: Directive
     term: str | None
-    pair: tuple[str, str, str, bool] | None
-    emphasis: bool
     start: int
+    span: tuple[int, int] = (0, 0)
+    #: True when emphasis stands inside or around the quotation marks (def-emphasis).
+    emphasis: bool = False
+    #: True when a blank or choice stands in the term (def-term-variable).
+    variable: bool = False
+    problem: str = ""
 
     @property
-    def single_quoted(self) -> bool:
-        return self.pair is not None and self.pair[3]
+    def identifier(self) -> str:
+        """The identifier the anchor declares, or ``""`` when it declares nothing:
+        without a term, or with a blank in it and no written identifier."""
+        if self.term is None or self.directive.malformed:
+            return ""
+        if self.directive.positional:
+            return self.directive.positional
+        return "" if self.variable else generate_identifier(self.term)[0]
 
 
-def find_definition_anchors(
-    text: str,
-    *,
-    language: str | None = None,
-    lexed: Lexed | None = None,
-) -> list[DefinitionAnchor]:
-    """Every ``{{def:}}`` in *text*, each with the quoted term preceding it.
-
-    Per §7.2 the term is found by scanning back from the directive: only
-    spacing may separate it from the closing quotation mark, and the span
-    opens at the nearest prior matching opening mark on the same line.
-    Directives in code spans, code blocks, and comments are literal (§11.4).
-    *lexed* is ``lex(text)`` when the caller has it.
-    """
-    closing = {pair[1]: pair for pair in accepted_delimiters(language)}
-    lexed = lexed or lex(text)
-    # A directive in the term is opaque: its quoted values are not the
-    # term's quotation marks.
-    scan = mask_directives(lexed.view, lexed.directives)
-    anchors: list[DefinitionAnchor] = []
-    for directive in lexed.directives:
-        if directive.name != "def":
+def _printed(text: str, start: int, end: int, covered: list[tuple[int, int, str]]) -> str:
+    """The text of ``[start, end)`` of a scanned text as it would be printed:
+    without comments and emphasis markers, a code span or link by its text,
+    escapes and character references decoded. *covered* is ``_covered`` of it."""
+    out: list[str] = []
+    pos = start
+    for at, stop, kind in covered[bisect_left(covered, (start, 0, "")):bisect_left(covered, (end, 0, ""))]:
+        if at < pos:
             continue
-        line_start = scan.rfind("\n", 0, directive.start) + 1
-        end = directive.start
-        while end > line_start and scan[end - 1] in _ANCHOR_GAP:
-            end -= 1
-        trailing = _trailing_emphasis(scan, line_start, end)
-        end -= trailing
-        pair = closing.get(scan[end - 1]) if end > line_start else None
-        opening = scan.rfind(pair[0], line_start, end - 1) if pair else -1
-        if pair is None or opening < 0:
-            anchors.append(DefinitionAnchor(directive, None, None, False, directive.start))
-            continue
-        leading = _trailing_emphasis(scan, line_start, opening)
-        anchors.append(
-            DefinitionAnchor(
-                directive=directive,
-                term=text[opening + 1:end - 1].strip(),
-                pair=pair,
-                emphasis=bool(leading or trailing),
-                start=opening - leading,
-            )
-        )
-    return anchors
+        out.append(decode(text[pos:at]))
+        if kind == "code":
+            ticks = len(text[at:stop]) - len(text[at:stop].lstrip("`"))
+            content = text[at + ticks:stop - ticks].replace("\n", " ")
+            out.append(content[1:-1] if content.startswith(" ") and content.endswith(" ") and content.strip() else content)
+        elif kind == "autolink":
+            out.append(text[at + 1:stop - 1])
+        elif kind in ("html", "directive"):
+            out.append(text[at:stop])
+        pos = stop
+    out.append(decode(text[pos:end]))
+    return "".join(out)
+
+
+def _covered(found: Inline, marks: set[int]) -> list[tuple[int, int, str]]:
+    """What is not printed as it is written, or at all, in order: ``(start, end, kind)``."""
+    covered = [(at, stop, kind) for kind, at, stop in found.literals]
+    covered += [(d.start, d.end, "directive") for d in found.directives]
+    covered += [(at, at + 1, "mark") for at in marks]
+    for link in found.links:
+        if link.kind in ("link", "image"):
+            covered += [(link.start, link.text[0], "mark"), (link.text[1], link.text[1] + 1, "mark")]
+    return sorted(covered)
+
+
+def find_definition_anchors(text: str, *, found: Inline | None = None) -> list[DefinitionAnchor]:
+    """Every ``{{def:}}`` in *text*, that of one paragraph or table cell, each
+    with the quoted term before it (§7.2). A malformed one is not among them: it
+    declares nothing (§11.4). *found* is ``scan(text)`` when the caller has it."""
+    found = found or scan(text)
+    definitions = [d for d in found.directives if d.name == "def" and not d.malformed]
+    if not definitions:
+        return []
+    view = found.view
+    spans = emphasis(found)
+    marks = {at for start, end, width in spans for at in (*range(start, start + width), *range(end - width, end))}
+    # Where each emphasis that begins before a place ends at the latest, and where the insertions are.
+    starts = sorted((start, stop) for start, stop, _width in spans)
+    ends = list(accumulate((stop for _start, stop in starts), max))
+    insertions = [d.start for d in found.directives if d.name in ("placeholder", "choose") and not d.malformed]
+
+    def emphasized(opening: int, end: int) -> bool:
+        at = bisect_left(starts, (opening, 0))
+        return at > 0 and ends[at - 1] > end - 1
+
+    def varies(opening: int, end: int) -> bool:
+        at = bisect_right(insertions, opening)
+        return at < len(insertions) and insertions[at] < end
+
+    covered = _covered(found, marks)
+    return [_anchor(directive, text, view, covered, marks, emphasized, varies) for directive in definitions]
+
+
+def _anchor(
+    directive: Directive, text: str, view: str, covered: list[tuple[int, int, str]], marks: set[int],
+    emphasized: Callable[[int, int], bool], varies: Callable[[int, int], bool],
+) -> DefinitionAnchor:
+    def none(problem: str) -> DefinitionAnchor:
+        return DefinitionAnchor(directive, None, directive.start, problem=problem)
+
+    line = view.rfind("\n", 0, directive.start) + 1
+    end = directive.start
+    while end > line and view[end - 1] in " \t":
+        end -= 1
+    around = False
+    while end > line and end - 1 in marks:
+        end -= 1
+        around = True
+    closing = view[end - 1] if end > line else ""
+    openings = _OPENING.get(closing, "")
+    if not openings:
+        if closing and closing in SINGLE_MARKS:
+            return none("single quotation marks do not define a term: write double ones")
+        return none("no quoted term stands directly before it on the same line")
+    opening = max(view.rfind(mark, line, end - 1) for mark in openings)
+    if opening < 0:
+        return none(f"no opening mark stands before the closing {closing} on the same line")
+    inside = view[opening + 1:end - 1]
+    if not strip_space(inside):
+        return none("nothing stands between the quotation marks")
+    before = text[opening - 1] if opening else ""
+    if view[opening] in "\"”" and before and not is_word_space(before) and before not in _BEFORE_OPENING:
+        return none(f"the opening mark directly follows '{before}': quotation marks are probably nested or mixed")
+    if sum(inside.count(mark) for mark in DOUBLE_MARKS) % 2:
+        return none("the term holds an odd number of double quotation marks: they are probably nested or mixed")
+    span = (opening + 1, end - 1)
+    return DefinitionAnchor(
+        directive=directive,
+        term=strip_space(_printed(text, *span, covered)),
+        start=opening,
+        span=span,
+        emphasis=around or any(at in marks for at in range(*span)) or opening - 1 in marks
+        or emphasized(opening, end),
+        variable=varies(opening, end),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -164,7 +184,7 @@ def find_definition_anchors(
 
 @dataclass(frozen=True)
 class DefinitionRef:
-    """A single declared definition with its source location (none in a drafting note, §15.6)."""
+    """A single declared definition with its source location (none in a drafting note, §T6)."""
 
     id: str
     term: str
@@ -222,32 +242,11 @@ def list_fragments(block: Block) -> list[ListFragment]:
     first paragraph, the block it opens with (§5.7) — and the items it is
     in, outermost first. Items are numbered in pre-order among all the
     list's items: an item before the items nested in it, empty items
-    included (§15.3). A list in a block quote is no unit: its fragments are
+    included (§T3). A list in a block quote is no unit: its fragments are
     in the items the quote is in."""
     return [ListFragment(text, position, items) for text, position, items, _scope in _fragments(block)]
 
 
-def fragment_scopes(block: Block) -> list[int]:
-    """The scope of each fragment of *block*, parallel to
-    ``block_fragments(block)``: fragments with the same number are in one
-    paragraph, the scope of a definition in it (§7.2, §16.3). A top-level
-    block's text, prefix and suffix are one paragraph (a lifted
-    ``{{term:}}`` target belongs to it too), as are those of a list item's
-    paragraph and of a block quote's; each block of an item or quote has its
-    own. A table's header row and each of its rows are scopes of their own,
-    not its cells: a glossary row (``| "Foo" {{def: foo}} | means … |``) is
-    one definition's paragraph. A quote too deep to read (``MAX_QUOTE_DEPTH``)
-    is one fragment, hence one scope. Numbers are per block, from 0."""
-    return [scope for _text, _position, _items, scope in _fragments(block)]
-
-
-def quote_ranges(block: Block) -> list[tuple[str, range]]:
-    """The block quotes in *block*, nested ones included, outermost first:
-    each quote's first line, and the indices of its fragments in
-    ``block_fragments(block)``."""
-    quotes: list[tuple[str, range]] = []
-    _fragments(block, quotes)
-    return quotes
 
 
 def _fragments(
@@ -293,7 +292,7 @@ def _fragments(
                     walk(child, depth + 1, path, False, False, held + 1)
             elif block.text:
                 # Too deep to read: its text as one, its fenced code blanked.
-                fragments.append((blank_fenced_code(block.text), False, path, scope))
+                fragments.append((block.text, False, path, scope))
                 scope += 1
             if quotes is not None:
                 quotes[slot] = (quotes[slot][0], range(at, len(fragments)))
@@ -309,30 +308,6 @@ def _fragments(
     return fragments
 
 
-def nested_blocks(block: Block) -> Iterator[Block]:
-    """*block* and every block in it, in document order: its list items'
-    blocks and the blocks its quotes hold (``parser.quote_content``), as
-    ``block_fragments`` reads them — a quote in ``MAX_QUOTE_DEPTH`` quotes
-    holding none but its text."""
-    from .parser import MAX_QUOTE_DEPTH, quote_content  # the parser builds on this module
-
-    def walk(block: Block, depth: int, held: int) -> Iterator[Block]:
-        yield block
-        if block.kind in LIST_KINDS:
-            for item in list_items(block):
-                for child in item.blocks:
-                    yield from walk(child, depth + 1, held)
-        elif block.kind == "quote" and held < MAX_QUOTE_DEPTH:
-            children, _spans = quote_content(block.text, depth + 1)
-            for child in children:
-                yield from walk(child, depth + 1, held + 1)
-
-    yield from walk(block, 0, 0)
-
-
-def _own_fragments(block: Block) -> list[tuple[str, bool]]:
-    """The fragments of a block that holds no blocks: ``block_fragments``."""
-    return [(text, position) for text, position, _scope in _scoped_fragments(block)]
 
 
 def fragments_before_target(block: Block) -> int:
@@ -373,7 +348,7 @@ def _fragments_and_target(block: Block) -> tuple[list[tuple[str, bool, int]], in
     lifted = block.kind in ("ref", "term")
     fragments: list[tuple[str, bool, int]] = []
     if block.kind == "code" and block.text:
-        fragments.append((blank_fenced_code(block.text), False, 0))
+        return [], 0
     elif block.text:
         fragments.append((block.text, paragraph, 0))
     if block.prefix:
@@ -391,25 +366,18 @@ def text_fragments(block: Block) -> list[str]:
     return [fragment for fragment, _anchor_position in block_fragments(block)]
 
 
-def collect_definitions(
-    document: Document,
-    *,
-    language: str | None = None,
-    lex_fragment: Callable[[str], Lexed] = lex,
-) -> list[DefinitionRef]:
+def collect_definitions(document: Document) -> list[DefinitionRef]:
     """Collect every definition declared in *document*, in document order.
 
     Scans both ``definition`` blocks (a paragraph whose leading token is a
-    definition anchor) and inline anchors inside any text fragment.
-    A ``{{def:}}`` in a drafting note is left out: assembly removes the note before
-    anything else (§15.7.2), so it declares nothing, and ``drafting-note-def`` reports
-    it (§15.6). *lex_fragment* lets a caller that lexes the same fragments share results.
+    definition anchor) and inline anchors inside any text fragment. A
+    ``{{def:}}`` in a drafting note is left out: assembly removes the note, and
+    ``drafting-note-invalid`` reports it (§T6). So is one that declares nothing (§7.2).
     """
-    lang = language or document.metadata.language
     refs: list[DefinitionRef] = []
     for section_index, block_index, block in document.iter_indexed_blocks():
         quotes: list[tuple[str, range]] = []
-        notes: DraftingNotes | None = None  # the block's drafting notes, once a definition asks (§15.6)
+        notes: DraftingNotes | None = None  # the block's drafting notes, once a definition asks (§T6)
         if block.kind == "definition":
             term = (block.term or "").strip()
             raw_id = (block.definition_id or "").strip()
@@ -428,122 +396,31 @@ def collect_definitions(
             )
         # (the one walk that numbers the fragments and finds the quotes among them)
         for fragment_index, (fragment, *_rest) in enumerate(_fragments(block, quotes)):
-            for anchor in find_definition_anchors(
-                fragment, language=lang, lexed=lex_fragment(fragment)
-            ):
-                # A malformed {{def:}} has no id to register; the validator
-                # reports it as directive-malformed.
-                if anchor.term is None or anchor.directive.malformed:
+            if "{{def:" not in fragment:
+                continue
+            for anchor in find_definition_anchors(fragment):
+                did = anchor.identifier
+                if anchor.term is None or not did:
                     continue
                 if notes is None:
                     notes = DraftingNotes(quotes)
                 if fragment_index in notes:
                     continue
-                term = anchor.term
-                raw_id = anchor.directive.positional or ""
-                did, lossy = (raw_id, False) if raw_id else generate_identifier(term)
+                auto = not anchor.directive.positional
                 refs.append(
                     DefinitionRef(
                         id=did,
-                        term=term,
+                        term=anchor.term,
                         section_index=section_index,
                         block_index=block_index,
                         fragment_index=fragment_index,
                         inline=True,
-                        auto_id=not raw_id,
-                        lossy_id=lossy,
+                        auto_id=auto,
+                        lossy_id=auto and generate_identifier(anchor.term)[1],
                         offset=anchor.directive.start,
                     )
                 )
     return refs
-
-
-class LinkDefinition(NamedTuple):
-    """What a link reference definition (``[label]: url "title"``, §4.7)
-    gives the links and images that name its label: its *url* and *title*,
-    raw as a ``link_definition`` block holds them (without ``<>`` and the
-    title's delimiters, backslash escapes and character references not
-    decoded); *title* is "" for none."""
-
-    url: str
-    title: str
-
-
-def collect_link_definitions(document: Document) -> dict[str, LinkDefinition]:
-    """The link reference definitions of *document* (§4.7, #92), by label.
-
-    The key is the label as CommonMark matches it (``markdown.normalize_label``):
-    without the space around it, each run of spaces and line breaks in it one
-    space, case-folded. The first definition in the document wins, as in
-    CommonMark, wherever it is: a definition in a list item or a block quote
-    counts for the whole document, and is met in document order — a list
-    item's blocks and the blocks of a quote (``nested_blocks``) in the place
-    they are written. A definition a quote holds past ``MAX_QUOTE_DEPTH``
-    is not read, nor one a model built in code gives an empty label. A
-    definition holding a directive is paragraph text (#92), so it is none:
-    its destination is not final until the directive is filled in. Derived
-    from the blocks on each call, not a field of the document."""
-    return {key: LinkDefinition(each.definition.target, each.definition.title) for key, each in locate_link_definitions(document).items()}
-
-
-class PlacedLinkDefinition(NamedTuple):
-    """A link reference definition and where it is in the document
-    (``locate_link_definitions``): the ``link_definition`` *definition* block
-    itself, the *section* (None: the preamble) and the index *block* of the
-    top-level block it is in, and its *ordinal* among the ``link_definition``
-    blocks in that block, nested ones included, in document order. The
-    ordinal names the block for ``Locator.definition`` (its line) and orders
-    the definitions of one top-level block; *fragment* puts it among its texts. ``collect_link_definitions`` gives
-    the ``LinkDefinition`` (url and title) of each, by label."""
-
-    section: int | None
-    block: int
-    ordinal: int
-    definition: Block
-    #: How many of the top-level block's ``block_fragments`` come before it, so that
-    #: it has its place among the texts: the definition lies after the fragment
-    #: numbered one less, and before the one with this number.
-    fragment: int
-
-
-def locate_link_definitions(document: Document) -> dict[str, PlacedLinkDefinition]:
-    """``collect_link_definitions`` with the blocks themselves and where they are
-    (``PlacedLinkDefinition``): the first definition of each label, by the same key
-    (``markdown.normalize_label``), in document order."""
-    found: dict[str, PlacedLinkDefinition] = {}
-    for each in iter_link_definitions(document):
-        key = normalize_label(each.definition.label)
-        if key:
-            found.setdefault(key, each)
-    return found
-
-
-def iter_link_definitions(document: Document) -> Iterator[PlacedLinkDefinition]:
-    """Every link reference definition of *document*, the first of its label or not, in document order
-    (``locate_link_definitions`` keeps the first of each): for a key other than the specification's
-    (``markdown.label_key``, #121)."""
-    for section, index, top in document.iter_indexed_blocks():
-        if not _may_hold_definition(top):
-            continue  # (a quote is not read again for nothing, #92 review)
-        before: list[int] = []
-        _fragments(top, None, before)  # (the walk that numbers the fragments, so they agree)
-        ordinal = 0
-        for block in nested_blocks(top):
-            if block.kind == "link_definition":
-                yield PlacedLinkDefinition(section, index, ordinal, block, before[ordinal])
-                ordinal += 1
-
-
-def _may_hold_definition(block: Block) -> bool:
-    """False if *block* holds no ``link_definition`` block, nested ones included, as
-    far as a look at it can tell, without reading the quotes in it again: a quote
-    holds one only if its text holds ``]:``, which ends the label of every
-    definition; a list item holds the blocks it has."""
-    if block.kind == "link_definition":
-        return True
-    if block.kind in LIST_KINDS:
-        return any(_may_hold_definition(child) for item in list_items(block) for child in item.blocks)
-    return block.kind == "quote" and "]:" in block.text
 
 
 def id_term(def_id: str) -> str:

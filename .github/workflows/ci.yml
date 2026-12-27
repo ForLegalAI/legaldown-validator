@@ -41,14 +41,16 @@ jobs:
 
       # The corpus is checked out and run for a pull request, and for a manual run
       # unless its `conformance` input is off.
-      - name: Check out the LegalDown specification (fixtures corpus only)
+      - name: Check out the LegalDown specification (fixtures corpus and examples)
         if: github.event_name != 'workflow_dispatch' || inputs.conformance
         uses: actions/checkout@v4
         with:
           repository: ForLegalAI/LegalDown
-          ref: v0.2
+          ref: v0.3
           path: .legaldown-spec
-          sparse-checkout: fixtures
+          sparse-checkout: |
+            fixtures
+            examples
           # A private specification repository needs a token with read access;
           # GITHUB_TOKEN cannot read another repository.
           token: ${{ secrets.SPEC_REPO_TOKEN || github.token }}
@@ -68,8 +70,8 @@ jobs:
         if: github.event_name != 'workflow_dispatch' || inputs.conformance
         env:
           LEGALDOWN_FIXTURES_DIR: .legaldown-spec/fixtures
-        # Cases for unimplemented rules are skipped and named, so a failure in
-        # tests/conformance is a regression against a rule this implementation claims.
+        # Cases that need a renderer are skipped and named; any failure in
+        # tests/conformance is a regression.
         run: pytest -q
 
       - name: Tests

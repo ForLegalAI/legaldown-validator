@@ -41,8 +41,8 @@ def test_a_quote_of_a_whitespace_only_line_is_empty():
     assert (block.kind, block.text) == ("quote", "")
 
 
-def test_a_heading_of_only_a_marker_is_a_new_section_in_a_document_with_no_title():
-    assert [section.title for section in parse("#  \n\nx\n").sections] == ["New Section"]
+def test_a_heading_without_text_has_an_empty_title():
+    assert [section.title for section in parse("#  \n\nx\n").sections] == [""]
 
 
 def test_the_filename_is_stripped():
