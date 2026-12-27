@@ -154,7 +154,8 @@ class DocumentIndex:
     #: The sections by the identifier a ``{{ref:}}`` names; an item's or paragraph's anchor
     #: gives the section it stands in.
     section_lookup: dict[str, SectionIndexEntry] = field(default_factory=dict)
-    #: Display text, by definition id (imported ones too, §7.5), party id and attachment id.
+    #: Display text, by definition id (imported ones too, §7.5), party id and attachment id. An
+    #: attachment's is its number, or else its title (§6.4).
     definition_lookup: dict[str, str] = field(default_factory=dict)
     party_lookup: dict[str, str] = field(default_factory=dict)
     attachment_lookup: dict[str, str] = field(default_factory=dict)

@@ -34,6 +34,20 @@ _SHAPES = {
     "a long list": lambda n: FRONT + "- a {when=q}\n" * n,
     "a long table": lambda n: FRONT + "| a |\n|---|\n" + "| b |\n" * n,
     "lines of a paragraph": lambda n: FRONT + "a\n" * n,
+    "references to nothing": lambda n: FRONT + "".join(f"# T{i} {{#t{i}}}\n\n{{{{ref: x{i}}}}}\n\n" for i in range(n)),
+    "comments left open in HTML": lambda n: FRONT + "<div>" + "<!--a" * n,
+    "comments left open on lines": lambda n: FRONT + "<!--\n" * n,
+    "markers left open": lambda n: FRONT + "x " + "{#" * n,
+    "links and emphasis": lambda n: FRONT + "[*a*](https://x) " * n,
+    "stars that nothing closes": lambda n: FRONT + "# " + "*a " * n + "b_ " * n,
+    "separate lists": lambda n: FRONT + "- a\n- b\n\nt\n\n" * (n // 4),
+    "a title of blanks left open": lambda n: '---\ntitle: "' + "{{placeholder: x " * n + '"\n---\n\n# A\n',
+    "attachments": lambda n: "---\ntitle: T\nattachments:\n" + "".join(
+        f"  - id: a{i}\n    title: S\n    file: a{i}.pdf\n" for i in range(n // 4)
+    ) + "---\n\n# A\n\n" + "".join(f"{{{{attach: a{i}}}}}\n\n" for i in range(n // 4)),
+    "a section for each choice": lambda n: "---\ntitle: T\nquestions:\n  c:\n    type: choice\n    choices:\n" + "".join(
+        f"      v{i}: V\n" for i in range(n // 2)
+    ) + "---\n\n" + "".join(f"# T {{#t when=c:v{i}}}\n\nx\n\n" for i in range(n // 2)),
 }
 
 

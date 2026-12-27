@@ -16,7 +16,7 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 #: Reads a file the document refers to, by its path as the document writes it
 #: (relative, ``/``-separated); ``None`` when there is no such file.
@@ -231,6 +231,22 @@ def loader_identity(load_file: LoadFile, relative: str) -> str | None:
     identify = getattr(load_file, "identify", None)
     identity = identify(relative) if callable(identify) else None
     return identity if isinstance(identity, str) else None
+
+
+def file_identity(path: str | os.PathLike[str]) -> tuple[Any, ...]:
+    """What makes two paths one file: its device and inode when it is there (a link, a link in a
+    directory on the way, a hard link, and a spelling in another case on a file system that
+    ignores case are all the file), and otherwise its absolute path in the case the system
+    compares by. Used for the files of a validation and of an assembly alike."""
+    try:
+        status = os.stat(path)
+    except (OSError, ValueError):  # not there, or no path at all
+        return ("path", os.path.normcase(os.path.abspath(path)))
+    if not status.st_ino:
+        # Some file systems (FAT, some network and FUSE mounts) give every file inode 0:
+        # there the inode tells no two files apart, and the real path has to.
+        return ("path", os.path.normcase(os.path.realpath(path)))
+    return (status.st_dev, status.st_ino)
 
 
 def within(base: Path, relative: str, root: str | os.PathLike[str] | Path | None = None) -> Path | None:

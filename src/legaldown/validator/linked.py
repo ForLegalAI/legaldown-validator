@@ -69,7 +69,7 @@ def import_definitions(check: Check, metadata: MetadataCheck) -> Imported | None
     line = amends.entries["file"].key.line
     path = file.text
     name = check.access.join(main.path, path)
-    seen = {check.access.identity(check.access.join("", main.file.name)) if not main.path else main.path}
+    seen = {check.access.identity(check.access.join("", main.file.name)) if not main.path else check.access.identity(main.path)}
     first = True
     while True:
         def unread(*, mentioned: bool = True, named: str = name) -> Imported:
@@ -97,8 +97,8 @@ def import_definitions(check: Check, metadata: MetadataCheck) -> Imported | None
             return unread(mentioned=not first)
         if found == "missing":
             if first:
-                check.report("amends-file-missing", main, line, f"the file '{path}' does not exist")
-            return unread()
+                check.report("amends-file-missing", main, line, check.access.absent(name, path))
+            return unread(mentioned=is_legaldown(name))  # (for any other file it was looked for, and no more is asked)
         if not is_legaldown(name):
             imported.open_ended = True
             return unread() if found == "unread" else imported
@@ -143,6 +143,8 @@ class TranslationCheck:
         if authoritative is not None and language is not None and language != authoritative:
             self._implicit(self.own)
         automatic = [self.own]
+        read: dict[str, Linked] = {}  # by file: many languages can name one
+        implicit = set()
         for code, entry in translations.entries.items():
             if entry.value.kind != "text" or self.metadata.has_blank(entry.value):
                 continue
@@ -152,22 +154,29 @@ class TranslationCheck:
                 check.report(problem, main, line, path_message(problem, path))
                 continue
             found = check.access.look(name) if path.strip() else "missing"
+            if found == "there" and check.access.read(name) is None:
+                found = "missing"  # (it is not UTF-8, §2.1)
             if found == "outside":
                 check.report("path-outside-root", main, line, path_message("path-outside-root", path))
                 continue
             if found == "missing":
-                check.report("translation-file-missing", main, line, f"the file '{path}' does not exist")
-            linked = _read_linked(check, name) if found == "there" else None
+                check.report("translation-file-missing", main, line, check.access.absent(name, path))
+            identity = check.access.identity(name)
+            earlier = read.get(identity)
+            linked = earlier or (_read_linked(check, name) if found == "there" else None)
             if linked is None:
                 check.skip(name, "linked", main, line)
                 continue
             for each in linked.check.unread:
                 if each.kind == "fragment" and each.mentioned:
                     check.skip(each.name, "linked", main, line)
-            automatic.append(linked)
-            if authoritative is not None and code != authoritative:
+            if authoritative is not None and code != authoritative and identity not in implicit:
+                implicit.add(identity)
                 self._implicit(linked)
-            self._compare(linked)
+            if earlier is None:
+                read[identity] = linked
+                automatic.append(linked)
+                self._compare(linked)
         if "authoritative" not in root.entries:
             for linked in automatic:
                 for part, at, what in automatic_places(linked)[:1]:

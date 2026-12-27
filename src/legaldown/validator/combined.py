@@ -3,16 +3,16 @@ definitions, blanks, questions, and the final check (§16.3–§16.5, §16.11, �
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable
 from dataclasses import dataclass, field
+from functools import cached_property
 
 from ..directives import Directive
 from ..identifiers import generate_identifier, is_identifier
 from ..source import Item, Node, Section
-from .conditions import ALWAYS, DECISION_TYPES, VALUE_TYPES, Presence
+from .conditions import ALWAYS, DECISION_TYPES, VALUE_TYPES, Alternatives, Presence
 from .content import PLACEHOLDER_TYPES, _hide_comments, fixed_by
 from .metadata import EXCLUDED_IDS, MetadataBlank, MetadataCheck, QuestionsCheck, contains_number
-from .parts import Anchor, Check, Definition, Part, Use, similar
+from .parts import Anchor, Check, Definition, Part, Use
 
 
 @dataclass(slots=True)
@@ -75,13 +75,15 @@ class CombinedCheck:
                 anchors.append(Anchor(identifier, kind, part, line, part.presence_of(unit), unit=unit))
 
     def _anchors(self) -> None:
-        check, together = self.check, self.questions.together
+        check = self.check
         # The anchors of each identifier so far: attachments, written ones and automatic ones, by presence.
         named: dict[tuple[str, str], dict[Presence, list[Anchor]]] = defaultdict(dict)
+        presences: dict[tuple[str, str], Alternatives] = defaultdict(lambda: Alternatives(self.questions))
 
         def first(identifier: str, kind: str, presence: Presence) -> Anchor | None:
             """The first anchor of this kind that can appear together with a unit of *presence*."""
-            return next((those[0] for each, those in named[identifier, kind].items() if together(each, presence)), None)
+            found = presences[identifier, kind].together(presence)
+            return None if found is None else named[identifier, kind][found][0]
 
         for anchor in sorted(
             check.anchors, key=lambda each: (each.kind != "attachment", *check.position(each.part, each.line))
@@ -106,6 +108,7 @@ class CombinedCheck:
                         + (f" of {other.part.name}" if other.part is not anchor.part else "")
                     ))
             named[identifier, kind].setdefault(presence, []).append(anchor)
+            presences[identifier, kind].add(presence)
         dropped = set()
         for anchor in check.anchors:
             if not anchor.automatic or not self.questions.satisfiable(anchor.presence):
@@ -113,7 +116,7 @@ class CombinedCheck:
             same = named[anchor.identifier, "automatic"]
             if (
                 len(same[anchor.presence]) > 1
-                or any(each != anchor.presence and together(each, anchor.presence) for each in same)
+                or presences[anchor.identifier, "automatic"].together(anchor.presence, but=anchor.presence) is not None
                 or first(anchor.identifier, "attachment", anchor.presence)
                 or first(anchor.identifier, "written", anchor.presence)
             ):
@@ -127,25 +130,25 @@ class CombinedCheck:
     # ── Definitions (§7.2) ────────────────────────────────────────
 
     def _definitions(self) -> None:
-        check, together = self.check, self.questions.together
-        written: dict[str, dict[Presence, None]] = defaultdict(dict)
+        check = self.check
+        written: dict[str, Alternatives] = defaultdict(lambda: Alternatives(self.questions))
         for each in check.definitions:
             if not each.automatic:
-                written[each.identifier][each.presence] = None
-        earlier: dict[tuple[str, bool], dict[Presence, None]] = defaultdict(dict)
+                written[each.identifier].add(each.presence)
+        earlier: dict[tuple[str, bool], Alternatives] = defaultdict(lambda: Alternatives(self.questions))
         for each in check.definitions:
             identifier, presence = each.identifier, each.presence
             before = earlier[identifier, each.automatic]
-            if any(together(other, presence) for other in before):
+            if before.together(presence) is not None:
                 if each.automatic:
                     self._takes_no_identifier(each)
                 else:
                     check.report("def-duplicate-id", each.part, each.line, (
                         f"another definition has the identifier '{identifier}'"
                     ))
-            elif each.automatic and any(together(other, presence) for other in written[identifier]):
+            elif each.automatic and written[identifier].together(presence) is not None:
                 self._takes_no_identifier(each)
-            before[presence] = None
+            before.add(presence)
         if self.imported is not None:
             for each in check.definitions:
                 if each.identifier in self.imported.terms:
@@ -162,29 +165,27 @@ class CombinedCheck:
 
     def _references(self) -> None:
         check = self.check
-        anchors: dict[str, dict[Presence, None]] = defaultdict(dict)
-        attachments: dict[str, dict[Presence, None]] = defaultdict(dict)
-        terms: dict[str, dict[Presence, None]] = defaultdict(dict)
+        anchors, attachments, terms = (defaultdict[str, Alternatives](lambda: Alternatives(self.questions)) for _ in range(3))
         for anchor in check.anchors:
-            (attachments if anchor.kind == "attachment" else anchors)[anchor.identifier][anchor.presence] = None
+            (attachments if anchor.kind == "attachment" else anchors)[anchor.identifier].add(anchor.presence)
         for each in check.definitions:
-            terms[each.identifier][each.presence] = None
+            terms[each.identifier].add(each.presence)
         for identifier in self.imported.terms if self.imported is not None else ():
-            terms[identifier][ALWAYS] = None
-        numbers: dict[str, list[str]] = defaultdict(list)
+            terms[identifier].add(ALWAYS)
+        numbers: dict[str, dict[str, None]] = defaultdict(dict)
         for entry in self.metadata.attachments:
             if (number := entry.texts.get("number", "").strip()) and "id" in entry.texts:
-                numbers[entry.texts["id"]].append(number)
+                numbers[entry.texts["id"]][number] = None
         for use in check.uses:
             name, value = use.directive.name, use.value
             if name == "ref":
                 self._reference(use, anchors, "ref-broken", "section, item or paragraph", attachments)
             elif name == "term":
                 self._reference(use, terms, "term-undefined", "definition")
-            elif name == "attach" and self._attachments_known():
+            elif name == "attach" and (self._attachments_known or not is_identifier(value)):
                 self._reference(use, attachments, "attach-undeclared", "attachment")
                 label = use.directive.params.get("label", "")
-                for number in numbers.get(value, []) if label else []:
+                for number in numbers.get(value, ()) if label else ():
                     if not contains_number(label, number):
                         check.report("attachment-number-mismatch", use.part, use.line, (
                             f"the label '{label}' does not contain the number '{number}' of the attachment"
@@ -193,6 +194,7 @@ class CombinedCheck:
             elif name == "party":
                 self._party(use)
 
+    @cached_property
     def _attachments_known(self) -> bool:
         """False when the frontmatter does not say which attachments there are (§3.1)."""
         if self.check.standalone:
@@ -210,8 +212,8 @@ class CombinedCheck:
         )
 
     def _reference(
-        self, use: Use, declared: dict[str, dict[Presence, None]], rule: str, what: str,
-        attachments: dict[str, dict[Presence, None]] | None = None,
+        self, use: Use, declared: dict[str, Alternatives], rule: str, what: str,
+        attachments: dict[str, Alternatives] | None = None,
     ) -> None:
         check, value = self.check, use.value
         found = declared.get(value)
@@ -220,14 +222,16 @@ class CombinedCheck:
                 check.report("ref-targets-attachment", use.part, use.line, (
                     f"'{value}' is an attachment: write '{{{{attach: {value}}}}}'"
                 ))
-            elif rule != "attach-undeclared" and check.fragments_unread:
-                pass  # an unread file may declare it (§17.2)
-            elif rule == "ref-broken" and not self._attachments_known() or rule == "term-undefined" and self._in_earlier_document(use):
+            elif rule != "attach-undeclared" and is_identifier(value) and (
+                check.fragments_unread  # an unread file may declare it (§17.2)
+                or not self._attachments_known  # and so may a file that the frontmatter would name (§3.1)
+                or rule == "term-undefined" and self._in_earlier_document(use)
+            ):
                 pass
             else:
                 check.report(rule, use.part, use.line, (
                     f"no {what} has the identifier '{value}'" if value else f"'{{{{{use.directive.name}:}}}}' names no {what}"
-                ) + similar(value, declared), host=True)
+                ) + check.suggestions.similar(rule, value, declared), host=True)
             return
         if use.in_note or self._safe(rule, value, found, use.presence):
             return
@@ -237,7 +241,7 @@ class CombinedCheck:
             f"for some answers, '{use.directive.source}' is present and the {what} '{value}' is not"
         ), host=True)
 
-    def _safe(self, rule: str, identifier: str, declared: Iterable[Presence], presence: Presence) -> bool:
+    def _safe(self, rule: str, identifier: str, declared: Alternatives, presence: Presence) -> bool:
         """``Questions.safe``, once for the references of one presence to one identifier."""
         key = (rule, identifier, presence)
         if key not in self._judged:
@@ -265,7 +269,7 @@ class CombinedCheck:
         if parties is not None and use.value not in parties:
             self.check.report("party-unknown", use.part, use.line, (
                 f"no party has the id '{use.value}'" if use.value else "'{{party:}}' names no party"
-            ) + similar(use.value, parties), host=True)
+            ) + self.check.suggestions.similar("party", use.value, parties), host=True)
 
     # ── Blanks (§10.7, §T2) ───────────────────────────────────────
 
@@ -308,7 +312,7 @@ class CombinedCheck:
                     ))
                 elif fixed and not first[1]:
                     first = kind, fixed
-            if check.is_template and identifier in EXCLUDED_IDS and identifier not in questions.entries:
+            if check.is_template and check.questions_known and identifier in EXCLUDED_IDS and identifier not in questions.entries:
                 check.report("question-invalid", places[0].part, places[0].line, (
                     f"'{identifier}' is no id for a blank of a template: other programs read it as a boolean or null"
                 ))
@@ -358,12 +362,15 @@ class CombinedCheck:
     # ── Presence (§T4) ────────────────────────────────────────────
 
     def _presences(self) -> None:
-        check = self.check
-        if not check.is_template:
+        check, questions = self.check, self.questions
+        if not check.is_template or not check.questions_known:
             return
         for part in check.parts:
             for unit, line in conditional_units(part):
-                if not self.questions.satisfiable(part.presence_of(unit)):
+                presence = part.presence_of(unit)
+                if any(questions.broken(each.question) for each in presence):
+                    continue  # (question-invalid says so)
+                if not questions.satisfiable(presence):
                     check.report("condition-never-true", part, line, (
                         "no answers make this condition and those around it true, so the text can never appear"
                     ))
@@ -374,6 +381,7 @@ class CombinedCheck:
         check = self.check
         open_include: tuple[Part, int] | None = None
         reported: set[int] = set()
+        lines = {id(each.part): each.line for each in check.main.includes.values()}
         for part, node in check.stream():
             if part.role == "attachment":
                 break
@@ -393,8 +401,7 @@ class CombinedCheck:
                     ))
                 open_include = None
             if part.role == "include" and part is not check.main and node.kind == "section":
-                line = next(each.line for each in check.main.includes.values() if each.part is part)
-                open_include = part, line
+                open_include = part, lines[id(part)]
 
     # ── The final check (§16.12) ──────────────────────────────────
 

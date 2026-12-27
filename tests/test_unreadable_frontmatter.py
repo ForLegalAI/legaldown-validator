@@ -136,11 +136,15 @@ _DECLARED = [
 ]
 
 
-def test_term_undefined_is_still_reported():
-    # Decision: a definition may come from the original an `amends` names, which the
-    # unreadable block might have said, but hiding every undefined term would mask real errors.
-    assert [r for r, *_ in _rows(_kept("---\n@x\n---\n\n# A\n\n{{term: nope}}\n"))] == [
-        "frontmatter-invalid-yaml", "term-undefined",
+def test_what_a_file_that_it_would_name_may_declare_is_not_reported():
+    """§3.1: a definition may come from an attachment file or an earlier document, and a question from ``questions``."""
+    body = "# A {when=a}\n\nx {when=b:c}\n\n{{term: nope}} {{ref: nope}} {{placeholder: yes}}\n"
+    assert [r for r, *_ in _rows(_kept(f"---\n@x\n---\n\n{body}"))] == ["frontmatter-invalid-yaml"]
+
+
+def test_an_identifier_that_nothing_can_declare_is_still_reported():
+    assert sorted(r for r, *_ in _rows(_kept("---\n@x\n---\n\n# A\n\n{{term:}} {{term: No Id}} {{ref: 1}}\n"))) == [
+        "frontmatter-invalid-yaml", "ref-broken", "term-undefined", "term-undefined",
     ]
 
 

@@ -21,6 +21,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import sys
@@ -32,11 +33,13 @@ import yaml
 
 from . import SPEC_VERSION, __version__
 from .answers import Answers, AnswersError, load_answers
-from .files import within, write_atomically
+from .files import file_identity, within, write_atomically
 from .frontmatter import FrontmatterError
 from .parser import load
+from .serializer import write_yaml
 from .template import Form, Template, diagnostic_dict, load_template
 from .validator import Diagnostic, FragmentKind, validate
+from .validator.access import is_legaldown
 
 # Exit codes: 0 clean, 1 diagnostics found, 2 usage/IO failure.
 EXIT_OK = 0
@@ -131,22 +134,6 @@ def _print_text(diagnostics: list[dict], *, quiet: bool) -> None:
     print(f"\n{summary}" if diagnostics else "No issues found.", file=sys.stderr)
 
 
-def file_identity(path: str | os.PathLike[str]) -> tuple[Any, ...]:
-    """What makes two paths one file: its device and inode when it is there (a link, a link in a
-    directory on the way, a hard link, and a spelling in another case on a file system that
-    ignores case are all the file), and otherwise its absolute path in the case the system
-    compares by. Used for the files of a validation and of an assembly alike."""
-    try:
-        status = os.stat(path)
-    except (OSError, ValueError):  # not there, or no path at all
-        return ("path", os.path.normcase(os.path.abspath(path)))
-    if not status.st_ino:
-        # Some file systems (FAT, some network and FUSE mounts) give every file inode 0:
-        # there the inode tells no two files apart, and the real path has to.
-        return ("path", os.path.normcase(os.path.realpath(path)))
-    return (status.st_dev, status.st_ino)
-
-
 def _judge(
     d: dict, own_file: tuple[Any, ...], identify: Callable[[str], tuple[Any, ...]]
 ) -> tuple[bool, tuple[Any, ...]]:
@@ -178,14 +165,7 @@ def _run_validate(args: argparse.Namespace) -> int:
 
     for raw_path in args.paths:
         path = Path(raw_path)
-        if path.is_dir():
-            targets = sorted(
-                p
-                for pattern in ("*.lgd", "*.legaldown", "*.legal.md")
-                for p in path.rglob(pattern)
-            )
-        else:
-            targets = [path]
+        targets = sorted(p for p in path.rglob("*") if is_legaldown(p.name)) if path.is_dir() else [path]
         for target in targets:
             # A file named twice, or by a directory and by its own path, or by a link beside it, is
             # one target: validated and reported once, at its first place. A link in another
@@ -376,7 +356,7 @@ def _save_answers(path: Path, answers: dict) -> str | None:
     """*answers* to the YAML file at *path*; a failure as text. A text that YAML would
     read as something else is quoted."""
     try:
-        text = yaml.safe_dump(dict(answers), sort_keys=False, allow_unicode=True, default_flow_style=False)
+        text = write_yaml(dict(answers))
         text.encode("utf-8")
         write_atomically(path, text)
     except (OSError, ValueError, RuntimeError, yaml.YAMLError) as exc:  # a UnicodeEncodeError is a ValueError; a link loop a RuntimeError
@@ -423,7 +403,6 @@ def _assemble(args: argparse.Namespace, state: dict[str, Any]) -> int:
         print("error: --save-answers names the template itself; it would be overwritten", file=sys.stderr)
         return EXIT_ERROR
     answers, unusable, failure = _read_answers(Path(args.answers) if args.answers else None)
-    state["answers"] = answers
     if failure is None:
         try:
             template = load_template(template_path, document_root=args.document_root)
@@ -434,6 +413,12 @@ def _assemble(args: argparse.Namespace, state: dict[str, Any]) -> int:
         except Exception as exc:
             # Not the template's fault: a bug in this validator, as in ``validate``.
             failure = f"internal error while reading {template_path}: {type(exc).__name__}: {exc} (please report this)"
+    saved = Path(args.save_answers) if args.save_answers else None
+    if (failure is not None or unusable is not None) and saved is not None and (
+        not saved.exists() or (args.answers and _same_file(saved, Path(args.answers)))
+    ):
+        # Which files the template names is not known, so no other file that is there is replaced.
+        state["answers"] = answers
     if failure is not None:
         print(f"error: {failure}", file=sys.stderr)
         return EXIT_ERROR
@@ -441,6 +426,10 @@ def _assemble(args: argparse.Namespace, state: dict[str, Any]) -> int:
         if unusable is not None:
             _print_diagnostics([unusable], args)
         return EXIT_DIAGNOSTICS
+    if saved is not None and (named := template._names(saved)) is not None:
+        print(f"error: --save-answers names '{named}', a file of the template; it would be overwritten", file=sys.stderr)
+        return EXIT_ERROR
+    state["answers"] = answers  # (to be saved from here on, whatever happens)
 
     try:
         if args.interactive and not template.problems:  # a template that cannot be assembled asks nothing
@@ -495,8 +484,12 @@ def _assemble(args: argparse.Namespace, state: dict[str, Any]) -> int:
     for relative, target in targets.items():
         if problem is None and target is None:
             problem = f"{relative} leads out of the output directory"
-        elif problem is None and target == template_path.resolve():
+        elif problem is None and target is not None and _same_file(target, template_path):
             problem = f"{relative} would overwrite the template"
+        elif problem is None and target is not None and (named := template._names(target)) is not None:
+            problem = f"{relative} would overwrite '{named}', a file of the template"
+        elif problem is None and target is not None and args.save_answers and _same_file(target, Path(args.save_answers)):
+            problem = f"--save-answers names {relative}, which assembly writes"
     if problem is not None:
         print(f"error: {problem}; nothing was written", file=sys.stderr)
         return EXIT_ERROR
@@ -809,6 +802,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--template and --no-template are only valid with --fragment")
     if getattr(args, "fragment_kind", None) is not None and not args.fragment:
         parser.error("--fragment-kind is only valid with --fragment")
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        # A character that the encoding of the output does not have (a file in a Windows code page) is
+        # written as an escape: it must not end the report.
+        sys.stdout.reconfigure(errors="backslashreplace")
     return args.func(args)
 
 

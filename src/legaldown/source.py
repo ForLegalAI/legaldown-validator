@@ -309,12 +309,15 @@ class SourceFile:
         text = block.text if node.parent is not None else paragraph_text(written)
         pieces = []
         at = 0
-        for number, part in enumerate(text.split("\n")):
-            line = node.start + number
-            if line - node.start >= len(written):  # (text that is not the source's: a list too deep to read)
+        number = 0
+        for part in text.split("\n"):
+            while number < len(written) - 1 and is_blank(written[number]):
+                number += 1  # (a list too deep to read is one text, without its blank lines)
+            if number >= len(written):
                 break
-            pieces.append((at, self.starts[line - 1] + _place(written[number], part)))
+            pieces.append((at, self.starts[node.start - 1 + number] + _place(written[number], part)))
             at += len(part) + 1
+            number += 1
         return Text(text, pieces or [(0, self.starts[node.start - 1])], node, self)
 
     def _line_text(self, text: str, node: Node) -> Text:

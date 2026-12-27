@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from itertools import pairwise
 
 from ..directives import DIRECTIVE_PARAMS, OPENER_RE, Directive
 from ..identifiers import generate_identifier, is_identifier
 from ..inline import Link, decode, is_plain
-from ..markdown import advance_column, is_drafting_marker, split_link_definitions, strip_comments
+from ..markdown import advance_column, comment_spans, is_drafting_marker, split_link_definitions, strip_comments
 from ..source import Item, Node, Section, Text, fence_is_closed, is_blank, is_fenced
 from ..values import (
     KNOWN_CURRENCIES,
@@ -35,7 +36,6 @@ _OWN_NUMBER_RE = re.compile(
     r"(?:[0-9]+[.)]|[0-9]+(?:\.[0-9]+)+[.)]?|[IVXLCDM]+[.)]|[A-Z][.)])(?:\s|\Z)"
     r"|(?:(?i:article|section|clause|part|chapter)\s+|§\s*)(?:[0-9]+[a-z]?|[IVXLCDM]+)(?![^\W_])"
 )
-_COMMENT_RE = re.compile(r"<!--(?!-?>).*?-->", re.DOTALL)
 _BLANK_OPENER_RE = re.compile(r"\{\{(placeholder|choose):")
 _UNFINISHED_RE = re.compile(r"\]\(|<[A-Za-z/]")
 _LOST_ITEM_RE = re.compile(r"[ \t]*(?:[-+*]|1[.)])[ \t]+\S")
@@ -48,7 +48,12 @@ _OLD_PARAMS = {"money": "currency", "duration": "unit"}
 
 def _hide_comments(text: str) -> str:
     """*text* with its complete comments blanked, line breaks kept."""
-    return _COMMENT_RE.sub(lambda match: re.sub("[^\n]", " ", match.group()), text)
+    kept, position = [], 0
+    for start, end in comment_spans(text):
+        if not text.startswith(("<!-->", "<!--->"), start):
+            kept += [text[position:start], re.sub("[^\n]", " ", text[start:end])]
+            position = end
+    return "".join([*kept, text[position:]])
 
 
 class ContentCheck:
@@ -59,6 +64,7 @@ class ContentCheck:
         self.part = part
         self.file = part.file
         self._columns: dict[int, bool] = {}  # (of `_aligned`, by list)
+        self._previous: dict[int, Node] | None = None  # (of `_before`, by node)
 
     def report(self, rule: str, line: int, message: str, *, level: str = "", host: bool = False) -> None:
         self.check.report(rule, self.part, line, message, level=level, host=host)
@@ -233,9 +239,13 @@ class ContentCheck:
 
     def _before(self, node: Node) -> Node | None:
         """The block before *node*, which is at the top level of the file."""
-        nodes = self.file.preamble if node.section is None else node.section.nodes
-        at = nodes.index(node)
-        return nodes[at - 1] if at else None
+        if self._previous is None:
+            self._previous = {
+                id(after): before
+                for nodes in (self.file.preamble, *(section.nodes for section in self.file.sections))
+                for before, after in pairwise(nodes)
+            }
+        return self._previous.get(id(node))
 
     def _lost_list(self, text: Text) -> None:
         node = text.node
@@ -409,7 +419,7 @@ class ContentCheck:
             problem = self._unsafe_without(text)
         condition = parse_condition(written)
         host = False
-        if not problem and self.check.main.file.readable and self._questions_known():
+        if not problem and self.check.questions_known:
             problem = self.check.questions.condition_problem(condition)
             host = condition is not None and condition.question not in self.check.questions.entries
         if self.part.role == "include" and self.check.is_template:
@@ -427,9 +437,6 @@ class ContentCheck:
         if found is None:
             found = self._columns[id(items)] = len({item.column for item in items.items}) <= 1
         return found
-
-    def _questions_known(self) -> bool:
-        return not isinstance(self.check.main.file.document.metadata.fields.get("questions"), (str, list))
 
     def _unsafe_without(self, text: Text) -> str:
         """Why the paragraph would be something else once its marker is gone (§T3)."""
@@ -578,7 +585,7 @@ class ContentCheck:
         for answer, phrase in params.items():
             if char := refused_character(phrase):
                 self.report("choose-invalid", line, f"the phrase for '{answer}' holds {char}, which it must not")
-        if not self.check.main.file.readable or not self._questions_known() or questions.broken(question):
+        if not self.check.questions_known or questions.broken(question):
             return
         if questions.type(question) not in DECISION_TYPES:
             self.report("choose-invalid", line, (

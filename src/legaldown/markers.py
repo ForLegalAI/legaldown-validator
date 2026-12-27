@@ -14,6 +14,7 @@ the caller to say. Shared by the parser, the validator and assembly.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from dataclasses import dataclass
 
 from .inline import IN_COMMENT, Inline, scan
@@ -53,6 +54,14 @@ class Markers:
     literal: tuple[tuple[int, int, bool], ...] = ()
 
 
+def _written(marker: str) -> str:
+    """*marker*, whose comments are ``IN_COMMENT``, without them: one before the closing brace is no
+    text of the marker, unlike a space there."""
+    inner = marker[:-1]
+    kept = inner.rstrip(" \t" + IN_COMMENT)
+    return (kept + "}" if IN_COMMENT in inner[len(kept):] else marker).replace(IN_COMMENT, " ")
+
+
 def parse_marker(text: str) -> Marker | None:
     """The marker *text* (braces included) holds, or None when it is not one:
     an attribute other than ``#id`` and ``when=``, one written twice, or a badly
@@ -61,7 +70,7 @@ def parse_marker(text: str) -> Marker | None:
         return None
     inner = text[1:-1]
     identifier = condition = ""
-    for word in inner.split():
+    for word in re.split(r"[ \t]+", inner):
         attribute = _ATTRIBUTE_RE.fullmatch(word)
         if attribute is None or (identifier if attribute["id"] else condition):
             break
@@ -70,9 +79,7 @@ def parse_marker(text: str) -> Marker | None:
         else:
             condition = attribute["when"]
     else:
-        if (identifier or condition) and inner[0] in "#w":
-            return Marker(identifier, condition)
-        return None
+        return Marker(identifier, condition)
     if inner.startswith("#") and "{" not in inner and inner.count("#") == 1 and not WHEN_RE.search(inner):
         return Marker(inner[1:])
     return None
@@ -92,25 +99,27 @@ def read_markers(found: Inline) -> Markers:
     if ending is not None:
         before = text[:ending.start()].rstrip(" \t\n")
         if before and not _ENDING_RE.search(before, max(before.rfind("{"), 0)):
-            marker = parse_marker(ending.group())
+            marker = parse_marker(_written(view[slice(*ending.span())]))
             if marker is not None:
                 span = ending.span()
     literal = []
     pos = 0
     limit = span[0] if marker is not None else len(ordinary)
-    opening = "{" if WHEN_RE.search(ordinary, 0, limit) else "{#"
+    whens = [match.start() for match in WHEN_RE.finditer(ordinary, 0, limit)]
+    opening = "{" if whens else "{#"
+    end = 0  # of the text that the last brace began: the next has the same up to there
     while (start := ordinary.find(opening, pos, limit)) >= 0:
-        close = ordinary.find("}", start, limit)
-        end = limit if close < 0 else close + 1
-        written = ordinary[start:end]
-        if WHEN_RE.search(written):
-            literal.append((start, end, True))
-        elif written.startswith("{#") and close >= 0:
-            literal.append((start, end, False))
+        if start >= end:
+            close = ordinary.find("}", start, limit)
+            end = limit if close < 0 else close + 1
+        holds_when = bisect_left(whens, start) < bisect_left(whens, end)
+        if holds_when or close >= 0 and ordinary.startswith("{#", start):
+            literal.append((start, end, holds_when))
+            pos = end
+        elif close < 0:
+            break  # nor does any brace after it
         else:
             pos = start + 1
-            continue
-        pos = end
     return Markers(marker, span, tuple(literal))
 
 

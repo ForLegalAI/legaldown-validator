@@ -140,6 +140,11 @@ class _Raw:
         line = self.file.line_at(offset) - 1
         return self.starts[line] + offset - self.file.starts[line]
 
+    def after(self, offset: int) -> int:
+        """Where the text up to *offset* of the file as read ends, with the whole line ending when it ends in one."""
+        line = self.file.line_at(offset)
+        return self.starts[line - 1] if offset == self.file.starts[line - 1] else self.at(offset - 1) + 1
+
     def line(self, number: int) -> int:
         """Where line *number* begins; the end of the text for the line after the last."""
         return self.starts[number - 1] if number <= len(self.starts) else len(self.text)
@@ -283,7 +288,7 @@ def _frontmatter_edits(analysis: Analysis, raw: _Raw, answers: Mapping[str, str]
         directive = blank.directive
         answer = answers.get(directive.positional or "")
         if answer is None:
-            edits += _typed(analysis, directive, lambda end: raw.at(end - 1) + 1)
+            edits += _typed(analysis, directive, raw.after)
             continue
         kind = analysis.check.questions.type(directive.positional or "") or directive.params.get("type", "text")
         written = _measure(answer, kind, directive) if kind in ("money", "duration") else answer
@@ -291,7 +296,7 @@ def _frontmatter_edits(analysis: Analysis, raw: _Raw, answers: Mapping[str, str]
             written = written.replace("\\", "\\\\").replace('"', '\\"')
         elif blank.value.style == "'":
             written = written.replace("'", "''")
-        edits.append((raw.at(directive.start), raw.at(directive.end - 1) + 1, written))
+        edits.append((raw.at(directive.start), raw.after(directive.end), written))
     return edits
 
 
@@ -341,7 +346,7 @@ def _body_edits(
         if not absent(condition):
             marks += _marker_edits(file, _marked_text(unit))
     marks.sort()
-    edits += [(raw.at(start), raw.at(end - 1) + 1, text) for start, end, text in marks]
+    edits += [(raw.at(start), raw.after(end), text) for start, end, text in marks]
     inserter = _Inserter(file, marks)
     for use in uses:
         directive = use.directive
@@ -351,7 +356,7 @@ def _body_edits(
         if answer is None:
             if directive.name == "placeholder":
                 text = use.text
-                edits += _typed(analysis, directive, lambda end, text=text: raw.at(text.end_offset(end) - 1) + 1)
+                edits += _typed(analysis, directive, lambda end, text=text: raw.after(text.end_offset(end)))
             continue
         kind = "text" if directive.name == "choose" else (
             analysis.check.questions.type(use.value) or directive.params.get("type", "text")
@@ -365,7 +370,7 @@ def _body_edits(
         else:
             written = f"{{{{{kind}: {_measure(answer, kind, directive)}}}}}"
         start, end = use.text.offset(directive.start), use.text.end_offset(directive.end)
-        edits.append((raw.at(start), raw.at(end - 1) + 1, written))
+        edits.append((raw.at(start), raw.after(end), written))
     return edits, [(first, last) for first, last, _indent in runs]
 
 
@@ -624,15 +629,17 @@ class _Inserter:
 class _Overlay:
     """Reads the output files, and all others where the template has them (§T7.2 step 8)."""
 
-    def __init__(self, files: Mapping[str, str], access: Access) -> None:
-        self._files = files
+    def __init__(self, files: dict[str, str], access: Access) -> None:
         self._access = access
+        # By file, since a translation in another folder calls the template by another path (``../en/nda.lgd``).
+        self._files = {access.identity(path): text for path, text in reversed(files.items())}
 
     def __call__(self, path: str) -> str | None:
-        return self._files[path] if path in self._files else self._access.read(path)
+        found = self._files.get(self._access.identity(path))
+        return self._access.read(path) if found is None else found
 
     def find(self, path: str) -> str:
-        return "there" if path in self._files else self._access.look(path)
+        return "there" if self._access.identity(path) in self._files else self._access.look(path)
 
     def identify(self, path: str) -> str | None:
         return loader_identity(self._access.load, path) if self._access.load is not None else None

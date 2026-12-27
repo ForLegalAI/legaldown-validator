@@ -14,6 +14,7 @@ import yaml
 
 from .directives import format_value
 from .files import write_atomically
+from .frontmatter import NO_LINE_ENDS
 from .markdown import (
     FENCE_OPEN_RE,
     LinkDefinitionSource,
@@ -41,7 +42,16 @@ from .models import (
     list_items,
     metadata_from_dict,
 )
-from .parser import ATX_HEADING_RE, LIST_ITEM_RE, RULE_RE, _expand_prefix, _paragraph_end, _parse_table
+from .parser import (
+    ATX_HEADING_RE,
+    LIST_ITEM_RE,
+    RULE_RE,
+    _expand_prefix,
+    _is_lazy_line,
+    _paragraph_end,
+    _parse_table,
+    is_drafting_note,
+)
 
 # ── Internal helpers ──────────────────────────────────────────────
 
@@ -350,7 +360,12 @@ def _render_block(block: Block, *, in_item: bool = False) -> str:
         # trailing whitespace is kept (it may be a hard break); a blank line
         # is written as ">".
         lines = block.text.split("\n")
-        return "\n".join(">" if is_blank(line) else f"> {_expand_prefix(line)}" for line in lines)
+        written = [">" if is_blank(line) else f"> {_expand_prefix(line)}" for line in lines]
+        for number, line in enumerate(lines[1:], 1):
+            # A clause directly under a drafting note stays outside its ``>``, where the validator finds it.
+            if line in block.lazy_lines and is_drafting_note(block) and _is_lazy_line(line) and not is_blank(lines[number - 1]):
+                written[number] = line
+        return "\n".join(written)
     if block.kind == "table":
         # GFM needs a header row; a table built without one gets empty
         # header cells, as wide as its widest row.
@@ -651,6 +666,22 @@ class _BlockDumper(yaml.SafeDumper):
         return True
 
 
+def _represent_text(dumper: _BlockDumper, value: str) -> yaml.Node:
+    """A text, in quotation marks when it holds a directive (§3.10): YAML itself asks for them only
+    where a space follows the colon, as in ``{{placeholder: x}}``. A character that PyYAML would write
+    as a line ending, though YAML 1.2 has none in it, is written as an escape."""
+    style = '"' if any(char in value for char in NO_LINE_ENDS) else "'" if "{{" in value else None
+    return dumper.represent_scalar("tag:yaml.org,2002:str", value, style=style)
+
+
+_BlockDumper.add_representer(str, _represent_text)
+
+
+def write_yaml(values: dict[str, Any]) -> str:
+    """*values* as YAML that this package and any reader of YAML 1.2 read as the same values, on unbroken lines."""
+    return yaml.dump(values, Dumper=_BlockDumper, sort_keys=False, allow_unicode=True, width=float("inf"))
+
+
 # ── Public API ────────────────────────────────────────────────────
 
 def serialize(document: Document) -> str:
@@ -674,7 +705,7 @@ def serialize(document: Document) -> str:
     parts: list[str] = []
     if not bare:
         # Never folded: a directive in a value stands on one line (§3.10).
-        frontmatter = yaml.dump(payload, Dumper=_BlockDumper, sort_keys=False, allow_unicode=True, width=float("inf")).strip()
+        frontmatter = write_yaml(payload).strip()
         parts = ["---", frontmatter, "---"]
     preamble = _render_blocks(document.preamble, last=not document.sections)
     if bare and preamble[1:2] and preamble[1].split("\n", 1)[0] == "---":

@@ -187,7 +187,8 @@ file that is not read, is refused, and what assembly makes is validated before i
 
 `-i` asks for the answers that are missing, as the questions are reached; there, `yes` and `no` are
 understood. The prompts go to standard error. `--save-answers FILE` writes the answers used, with
-those typed, also after an interruption; comments in an answers file it replaces are lost.
+those typed, also after an interruption; comments in an answers file it replaces are lost. It is
+refused for a file that the template names, or that assembly writes.
 
 `questions` lists the questions reached, which are unanswered, which stop assembly, and what is
 wrong with the answers. `--format json` is `Form.as_dict()`, and `--check` exits 1 for answers that
@@ -233,7 +234,7 @@ may change the API, a patch release does not. Other modules are internal.
 | `result.index.…` | Contents |
 |---|---|
 | `sections`, `section_lookup` | `SectionIndexEntry(title, identifier, path, level, number, alternative, file)`: the numbered sections of the document, with those of its included files in place, then those of each attachment file; and by identifier. Alternatives that cannot both appear share a number |
-| `definition_lookup`, `party_lookup`, `attachment_lookup` | Display text by identifier |
+| `definition_lookup`, `party_lookup`, `attachment_lookup` | Display text by identifier; an attachment's is its number, or else its title |
 | `values` | `dates`, `money`, `durations` and `placeholders`, as written |
 | `blanks` | The placeholders by id, each with its type and what it fixes (`Blank`) |
 | `is_template` | Whether the document is a template (§T1) |

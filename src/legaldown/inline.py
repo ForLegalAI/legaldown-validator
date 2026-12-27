@@ -108,6 +108,7 @@ class _Scanner:
         self._runs: dict[int, list[int]] | None = None
         self._none_after: dict[str, bool] = {}  # closers with no occurrence further on
         self._marker: int | None = None
+        self._line_end = 0  # of the line of the last directive
 
     def _find(self, closer: str, at: int) -> int:
         """``text.find``, which does not search again for a closer that is nowhere further on."""
@@ -212,8 +213,10 @@ class _Scanner:
     def _directive(self, at: int) -> Directive:
         """The directive opened at *at*: it extends to the end of its line,
         but not over a marker that ends the text (§11.4)."""
-        line_end = self.text.find("\n", at)
-        limit = len(self.text) if line_end < 0 else line_end
+        if self._line_end <= at:
+            line_end = self.text.find("\n", at)
+            self._line_end = len(self.text) if line_end < 0 else line_end
+        limit = self._line_end
         if self._marker is None:
             found = trailing_marker(self.text)
             self._marker = found if found is not None else -1
@@ -313,17 +316,24 @@ def scan(text: str) -> Inline:
 _TRAILING_RE = re.compile(r"\{(?:#[^{}]*|when=[^{}]*)\}\Z")
 
 
+def _before_space(text: str, end: int) -> int:
+    """The end of ``text[:end]`` without the spaces, tabs and line breaks at its end."""
+    while end and text[end - 1] in " \t\n":
+        end -= 1
+    return end
+
+
 def trailing_marker(text: str) -> int | None:
     """Where the marker syntax that ends *text* begins, comments after it
     left out, or None: what a directive that is not closed does not run over."""
     if "}" not in text or ("{#" not in text and "{when=" not in text):
         return None
-    end = len(text.rstrip(" \t\n"))
+    end = _before_space(text, len(text))
     while text.endswith("-->", 0, end):
         opening = text.rfind("<!--", 0, end - 3)
         if opening < 0 or opening + 4 > end - 3:
             break
-        end = len(text[:opening].rstrip(" \t\n"))
+        end = _before_space(text, opening)
     begin = text.rfind("{", 0, end)
     if begin < 0 or not text.endswith("}", 0, end) or _TRAILING_RE.match(text[begin:end]) is None:
         return None
@@ -379,18 +389,16 @@ def emphasis(found: Inline) -> list[tuple[int, int, int]]:
             opens, closes = left and (not right or mark_before), right and (not left or mark_after)
         runs.append([match.group()[0], start, end - start, opens, closes, end - start])
 
-    def region(at: int) -> tuple[int, int] | None:
-        """The innermost link text *at* is in: emphasis does not cross its brackets."""
-        inside = [each for each in regions if each[0] <= at < each[1]]
-        return min(inside, key=lambda each: each[1] - each[0]) if inside else None
-
-    regions_of = [region(int(run[1])) for run in runs] if regions else [None] * len(runs)
-    for scope in dict.fromkeys(sorted(set(regions_of), key=lambda each: (each is None, (each or (0, 0))[0] * -1))):
+    for scope in _by_region(runs, regions):
         stack: list[list[int | str | bool]] = []
-        for run in (run for run, own in zip(runs, regions_of, strict=True) if own == scope):
+        # Below which place in the stack no run of a kind finds its opener (the ``openers_bottom`` of CommonMark).
+        bottoms: dict[tuple[int | str | bool, ...], int] = {}
+        for run in scope:
             if run[4]:
+                kind = (run[0], run[3], int(run[5]) % 3)
+                bottom = bottoms.get(kind, 0)
                 at = len(stack) - 1
-                while at >= 0 and run[2]:
+                while at >= bottom and run[2]:
                     opener = stack[at]
                     odd = (opener[4] or run[3]) and (int(opener[5]) + int(run[5])) % 3 == 0 and (
                         int(opener[5]) % 3 or int(run[5]) % 3
@@ -407,9 +415,34 @@ def emphasis(found: Inline) -> list[tuple[int, int, int]]:
                     if not opener[2]:
                         del stack[at]
                         at -= 1
+                    for each, place in bottoms.items():
+                        bottoms[each] = min(place, len(stack))
+                if run[2]:
+                    bottoms[kind] = len(stack)
             if run[2] and run[3]:
                 stack.append(run)
     return sorted(spans)
+
+
+def _by_region(
+    runs: list[list[int | str | bool]], regions: list[tuple[int, int]]
+) -> list[list[list[int | str | bool]]]:
+    """*runs*, in the order of the text, by the innermost link text (*regions*, which nest) that each is
+    in: emphasis does not cross its brackets."""
+    found: dict[tuple[int, int] | None, list[list[int | str | bool]]] = {}
+    inside: list[tuple[int, int]] = []
+    coming = sorted(regions, key=lambda each: (-each[0], each[1]))  # the next one last
+    for run in runs:
+        at = int(run[1])
+        while coming and coming[-1][0] <= at:
+            region = coming.pop()
+            while inside and inside[-1][1] <= region[0]:
+                inside.pop()
+            inside.append(region)
+        while inside and inside[-1][1] <= at:
+            inside.pop()
+        found.setdefault(inside[-1] if inside else None, []).append(run)
+    return list(found.values())
 
 
 def is_plain(found: Inline) -> bool:

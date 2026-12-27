@@ -140,6 +140,10 @@ class Block:
     #: A ``heading`` block's level, 1 to 6: a heading in a list item or a
     #: block quote, which is not a section (§4.1). 0 for other blocks.
     level: int = 0
+    #: Of a drafting note (§T6), its lines, as in ``text``, that are written without ``>``.
+    #: Each is an Error (drafting-note-invalid): probably a clause that would be removed with the
+    #: note, so ``serialize`` writes them as they are.
+    lazy_lines: list[str] = field(default_factory=list)
 
 
 LIST_KINDS = ("ordered_list", "unordered_list")
@@ -456,6 +460,7 @@ def block_from_dict(data: dict[str, Any] | None) -> Block:
         rows=_table_rows(list(merged.get("rows") or []), len(headers)),
         align=_table_align(list(merged.get("align") or []), len(headers)),
         level=heading_level(merged.get("level")) if kind == "heading" else 0,
+        lazy_lines=[str(line) for line in list(merged.get("lazy_lines") or [])] if kind == "quote" else [],
     )
 
 

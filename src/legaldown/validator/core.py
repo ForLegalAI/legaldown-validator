@@ -121,10 +121,7 @@ def analyse(
     if fragment is not None:
         main.role = fragment
         main.above = 1 if fragment == "attachment" else None
-        check.is_template = bool(template)
-    metadata = read_document(check, main)
-    if template is False:
-        check.is_template = False
+    metadata = read_document(check, main, template=template)
     imported = import_definitions(check, metadata)
     combined = CombinedCheck(check, metadata, imported)
     combined.run()

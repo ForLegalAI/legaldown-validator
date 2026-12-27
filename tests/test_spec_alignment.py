@@ -2181,16 +2181,17 @@ def test_raw_html_in_an_item(body, items):
 
 
 @pytest.mark.parametrize(("body", "kinds", "checked"), [
-    # A lone tag short of a list item's or quote's content starts an HTML
-    # block there (cmark-gfm), rather than lazily continuing the paragraph;
-    # the line after it is the HTML's.
-    ("- a\n<span>\ny {{ref: nowhere}}\n", [_U, "html"], False),
-    ("> a\n<span>\nb {{ref: nowhere}}\n", ["quote", "html"], False),
+    # A lone tag cannot interrupt a paragraph (CommonMark), so without the item's
+    # indentation or the quote's ``>`` it lazily continues theirs, as the line after it does.
+    ("- a\n<span>\nb {{ref: nowhere}}\n", [_U], True),
+    ("> a\n<span>\nb {{ref: nowhere}}\n", ["quote"], True),
+    ("- > a\n</b>\nb {{ref: nowhere}}\n", [_U], True),
+    ("- a\n<span>\n- b {{ref: nowhere}}\n", [_U], True),
+    # A block-level tag can interrupt one, and starts an HTML block where the line stands.
     ("- > a\n</div>\nb {{ref: nowhere}}\n", [_U, "html"], False),
-    # Where no container is left, it cannot interrupt the paragraph.
     ("a\n<span>\nb {{ref: nowhere}}\n", ["ref"], True),
 ])
-def test_a_lone_tag_is_no_lazy_line(body, kinds, checked):
+def test_a_lone_tag_is_a_lazy_line(body, kinds, checked):
     blocks = parse(_FRONTMATTER + body).sections[0].blocks
     assert [block.kind for block in blocks] == kinds
     assert ("ref-broken" in _validate(body).rules()) == checked

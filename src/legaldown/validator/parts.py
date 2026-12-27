@@ -155,10 +155,23 @@ class Check:
         self.anchors: list[Anchor] = []
         self.definitions: list[Definition] = []
         self.unread: list[Unread] = []
+        #: True when an included or attachment file was not read: it may declare or use anything (§17.2).
+        self.fragments_unread = False
+        self.suggestions = Suggestions()
 
     @property
     def main(self) -> Part:
         return self.parts[0]
+
+    @property
+    def questions_known(self) -> bool:
+        """False when the frontmatter does not say which questions there are (§3.1): it cannot be read,
+        or ``questions`` has the wrong form."""
+        front = self.main.file.frontmatter
+        if front is None:
+            return True
+        declared = front.root.get("questions")
+        return front.error is None and (declared is None or declared.kind in ("none", "map"))
 
     def report(
         self, rule: str, part: Part, line: int | None, message: str, *, level: str = "", host: bool = False,
@@ -187,6 +200,7 @@ class Check:
         place = self.position(part, line)
         found = Unread(name, kind, line, part.name, place, blocks_final=kind == "fragment", mentioned=mentioned)
         self.unread.append(found)
+        self.fragments_unread = self.fragments_unread or kind == "fragment"
         return found
 
     def position(self, part: Part, line: int) -> tuple[int, int, int]:
@@ -195,11 +209,6 @@ class Check:
         if role == 0:
             return line, 0, 0
         return (number, 1, line) if role == 1 else (sys.maxsize, number, line)
-
-    @property
-    def fragments_unread(self) -> bool:
-        """True when an included or attachment file was not read: it may declare or use anything (§17.2)."""
-        return any(each.kind == "fragment" for each in self.unread)
 
     def stream(self) -> Iterator[tuple[Part, Node]]:
         """The top-level blocks of the combined document in document order (§5.5): the
@@ -216,7 +225,30 @@ class Check:
                 yield from ((part, node) for node in part.file.top_level())
 
 
-def similar(identifier: str, known: Iterable[str]) -> str:
-    """The end of a message naming an identifier like *identifier* that exists, or ``""`` (§5.8)."""
-    close = difflib.get_close_matches(identifier, sorted(set(known)), n=1, cutoff=0.7) if identifier else []
-    return f"; did you mean '{close[0]}'?" if close else ""
+class Suggestions:
+    """The likely meaning of an identifier that nothing declares (§5.8). It is a help, so there is a
+    limit to the work for one document: one with thousands of broken references gets it for the first of them."""
+
+    #: How many pairs of identifiers are compared, and the length of the longest that is.
+    COMPARISONS = 50_000
+    LONGEST = 80
+
+    def __init__(self) -> None:
+        self._left = self.COMPARISONS
+        self._known: dict[str, list[str]] = {}
+        self._found: dict[tuple[str, str], str] = {}
+
+    def similar(self, what: str, identifier: str, known: Iterable[str]) -> str:
+        """The end of a message naming an identifier like *identifier* among *known*, or ``""``. *known*
+        are all those of the kind *what*, the same at each call."""
+        if (what, identifier) in self._found:
+            return self._found[what, identifier]
+        if what not in self._known:
+            self._known[what] = sorted({each for each in known if len(each) <= self.LONGEST})
+        candidates = self._known[what]
+        if not identifier or len(identifier) > self.LONGEST or len(candidates) > self._left:
+            return ""
+        self._left -= len(candidates)
+        close = difflib.get_close_matches(identifier, candidates, n=1, cutoff=0.7)
+        self._found[what, identifier] = found = f"; did you mean '{close[0]}'?" if close else ""
+        return found

@@ -170,6 +170,84 @@ _LAST_RE = re.compile(r"^(?:---|\.\.\.)[ \t]*\n?[ \t\n]*\Z", re.MULTILINE)
 MAX_DEPTH = 100
 
 
+class _Loader(yaml.BaseLoader):
+    """PyYAML's reading of the source, with the tabs that YAML 1.2 allows between the parts of a line
+    and in a plain text. PyYAML refuses them, though not as indentation, where they are none."""
+
+    def _rest_is_blank(self) -> bool:
+        length = 0
+        while self.peek(length) in " \t":
+            length += 1
+        return self.peek(length) in "\0\r\n#"
+
+    def scan_to_next_token(self) -> None:
+        super().scan_to_next_token()
+        while self.peek() == "\t":
+            on_its_line = self.buffer[self.pointer - self.column:self.pointer].strip(" \t")
+            if not on_its_line and self.column <= self.indent and not self._rest_is_blank():
+                return  # it stands for indentation
+            while self.peek() in " \t":
+                self.forward()
+            if not self.flow_level:
+                self.allow_simple_key = False  # no key and no ``-`` of a list follows a tab
+            super().scan_to_next_token()
+
+    def scan_block_scalar_indicators(self, start_mark: Any) -> tuple[bool | None, int | None]:
+        """What stands after the ``|`` or ``>`` of a block text, a tab after it like a space."""
+        length = 0
+        while self.peek(length) in "+-123456789":
+            length += 1
+        signs = self.prefix(length)
+        keeps, digits = signs.strip("123456789"), signs.strip("+-")
+        if len(keeps) > 1 or len(digits) > 1 or self.peek(length) not in "\0 \t\n\r":
+            return super().scan_block_scalar_indicators(start_mark)  # (which says what is wrong)
+        self.forward(length)
+        return (keeps == "+" if keeps else None), (int(digits) if digits else None)
+
+    def scan_block_scalar_ignored_line(self, start_mark: Any) -> None:
+        while self.peek() in " \t":
+            self.forward()
+        super().scan_block_scalar_ignored_line(start_mark)
+
+    def _document_ends(self) -> bool:
+        return self.prefix(3) in ("---", "...") and self.peek(3) in "\0 \t\n"
+
+    def scan_plain_spaces(self, indent: int, start_mark: Any) -> list[str] | None:
+        """The space inside a plain text, as in PyYAML, a tab like a space."""
+        length = 0
+        while self.peek(length) in " \t":
+            length += 1
+        space = self.prefix(length)
+        self.forward(length)
+        if self.peek() != "\n":
+            return [space] if space else []
+        self.scan_line_break()
+        self.allow_simple_key = True
+        breaks = 0
+        while not self._document_ends():
+            if self.peek() == " " or self.peek() == "\t" and (self.column >= indent or self._rest_is_blank()):
+                self.forward()
+            elif self.peek() == "\n":
+                self.scan_line_break()
+                breaks += 1
+            else:
+                return ["\n"] * breaks or [" "]
+        return None
+
+
+#: Characters that end a line in YAML 1.1, as PyYAML has it, and are text in YAML 1.2.
+NO_LINE_ENDS = "\x85\u2028\u2029"
+
+
+def _stand_ins(text: str) -> dict[int, str]:
+    """For each of ``NO_LINE_ENDS`` a character that *text* does not hold, written out or as an escape."""
+    if not any(char in text for char in NO_LINE_ENDS):
+        return {}
+    lowered = text.lower()
+    free = (chr(code) for code in range(0xE000, 0xF900) if chr(code) not in text and f"{code:x}" not in lowered)
+    return {ord(char): next(free) for char in NO_LINE_ENDS}
+
+
 class _Reader:
     """Builds the values from PyYAML's parser events, which say how each is
     written: the schema of §3.1 is not one of PyYAML's."""
@@ -179,6 +257,8 @@ class _Reader:
         self._block = source[start:end]
         self._start = start
         self._breaks = find_all(self._block, "\n")
+        self._stand_ins = _stand_ins(self._block)
+        self._stood_for = {ord(stand_in): chr(char) for char, stand_in in self._stand_ins.items()}
 
     def _line(self, index: int) -> int:
         return bisect_right(self._breaks, index - 1) + self._first_line
@@ -194,7 +274,7 @@ class _Reader:
         root: Value | None = None
         loader = None
         try:
-            loader = yaml.BaseLoader(self._block)
+            loader = _Loader(self._block.translate(self._stand_ins))
             while loader.check_event():
                 event = loader.get_event()
                 if isinstance(event, yaml.DocumentStartEvent) and root is not None:
@@ -259,7 +339,7 @@ class _Reader:
         style = event.style or ""
         if not style and event.value in ("", "~", "null"):
             return Value("none", line, *at)
-        return Value("text", line, *at, text=event.value, style=style)
+        return Value("text", line, *at, text=event.value.translate(self._stood_for), style=style)
 
     def _add(self, value: Value, parent: Value, waiting: list[Value | None]) -> None:
         if parent.kind == "list":

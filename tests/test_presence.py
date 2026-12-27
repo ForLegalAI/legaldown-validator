@@ -7,6 +7,7 @@ import random
 import pytest
 
 from legaldown.grammar import Condition, Questions
+from legaldown.validator.conditions import Alternatives
 
 _QUESTIONS = Questions({
     "a": {"type": "boolean"}, "b": {"type": "boolean"},
@@ -66,3 +67,18 @@ def test_safe_is_the_rule_of_the_specification_and_never_wrong(seed):
         assert not safe or here <= set().union(*sets)
         outcomes.add(safe)
     assert outcomes == {True, False}
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_alternatives_are_found_as_by_comparing_each_with_every_other(seed):
+    rng = random.Random(seed)
+    for _ in range(300):
+        added = [_presence(rng, 2) for _ in range(rng.randint(0, 7))]
+        places, distinct = Alternatives(_QUESTIONS, added), list(dict.fromkeys(added))
+        assert list(places) == distinct and len(places) == len(distinct)
+        for presence in (*distinct, _presence(rng, 3)):
+            both = [each for each in distinct if _QUESTIONS.together(each, presence)]
+            assert places.together(presence) == next(iter(both), None)
+            assert places.together(presence, but=presence) == next((each for each in both if each != presence), None)
+            assert set(both) <= set(places.beside(presence))
+            assert _QUESTIONS.safe(places, presence) == _QUESTIONS.safe(distinct, presence)

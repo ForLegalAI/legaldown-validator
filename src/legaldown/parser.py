@@ -101,9 +101,8 @@ def _is_lazy_line(line: str) -> bool:
     the list item or block quote whose paragraph it continues — a table's
     row included, whose delimiter row must be in the container (GFM). Any
     list item marker is taken to start a list, as this parser has always
-    read them; a lone HTML tag, which cannot interrupt a
-    paragraph, starts an HTML block where the line leaves its container
-    (cmark-gfm). A line indented four or more columns starts none: indented
+    read them; a lone HTML tag starts no block, since it cannot interrupt a
+    paragraph. A line indented four or more columns starts none: indented
     code cannot interrupt a paragraph."""
     if indent_width(line) >= 4:
         return bool(line.strip(" \t"))
@@ -113,7 +112,7 @@ def _is_lazy_line(line: str) -> bool:
         and not ATX_HEADING_RE.match(line)
         and not RULE_RE.match(line)
         and not LIST_ITEM_RE.match(line)
-        and html_block_opening(line) is None
+        and html_block_opening(line, in_paragraph=True) is None
         and not line.lstrip(" \t").startswith(">")
     )
 
@@ -473,8 +472,8 @@ class _Quote:
             self.paragraph = False
             self._columns = outer + marks
         elif (
-            # A lone tag cannot interrupt the paragraph the line is in, when it starts no item.
-            html := html_block_opening(body, in_paragraph=was and inside and quote is None and not column)
+            # A lone tag cannot interrupt a paragraph, when it starts no item.
+            html := html_block_opening(body, in_paragraph=was and not column)
         ) is not None:
             (marker,) = html
             if marker is None or not marker.search(body):
@@ -949,9 +948,9 @@ def _scan_list(
             reach = offset if marker else shift  # the items nested on the first line that the block is in
             fence_column = content_indent + reach if reach else 0
             # So may raw HTML, which runs to its end or its item's (a lone
-            # tag cannot interrupt the item's paragraph, CommonMark).
+            # tag cannot interrupt a paragraph, also one that it only lazily continues, CommonMark).
             opened = None if fence or (marker and first_code) else html_block_opening(
-                body, in_paragraph=in_paragraph and not marker
+                body, in_paragraph=(in_paragraph or was_open) and not marker
             )
             if opened is not None and (opened[0] is None or not opened[0].search(body)):
                 # (the block of a line short of the current item is its container's: the outer item that the line reaches)
@@ -1548,6 +1547,11 @@ def _parse_body(
             end, quoted, open_paragraph = _read_quote(lines, index)
             raw = "\n".join(quoted)
             blocks.append(Block(kind="quote", text=normalise_text("quote", raw) if tidy else raw))
+            if headings and is_drafting_marker(quoted[0]):
+                blocks[-1].lazy_lines = [
+                    text for text, source in zip(quoted, lines[index:end], strict=True) if source.lstrip(" \t")[:1] != ">"
+                    or indent_width(source) >= 4
+                ]
             index = end
             # The quote took every line it could continue; a paragraph after
             # it is lazy only if the quote's is still open.

@@ -27,8 +27,8 @@ def build_index(check: Check, combined: CombinedCheck) -> DocumentIndex:
     index.party_lookup.update(metadata.parties or {})
     for entry in metadata.attachments:
         if "id" in entry.texts:
-            title = entry.value.get("title")
-            index.attachment_lookup.setdefault(entry.texts["id"], title.text if title is not None else "")
+            shown = [value.text for key in ("number", "title") if (value := entry.value.get(key)) is not None and not value.empty]
+            index.attachment_lookup.setdefault(entry.texts["id"], shown[0] if shown else entry.texts["id"])
     for name, places in combined.blanks.items():
         used = [place for place in places if not place.in_note]
         if not used:
@@ -139,7 +139,7 @@ def _placed(check: Check, part: Part) -> list[PlacedMarker]:
                 continue
             is_list = block.kind in LIST_KINDS
             lines = [
-                (text.line(text.markers.span[0]), inner)
+                (text, inner)
                 for inner in node.walk() for text in inner.texts
                 if inner.kind == "paragraph" and not inner.quotes and text.markers.marker is not None
                 and (not isinstance(inner.parent, Item) or inner.parent.first_paragraph is text)
@@ -149,11 +149,14 @@ def _placed(check: Check, part: Part) -> list[PlacedMarker]:
             for position, fragment in enumerate(fragments):
                 if not fragment.anchor or "{" not in fragment.text:
                     continue
-                markers = read_markers(scan(fragment.text))
+                # (What follows a directive that the model holds apart is only the end of a paragraph's text.)
+                suffix = block.kind in ("ref", "term")
+                markers = read_markers(scan("x" + fragment.text if suffix else fragment.text))
                 if markers.marker is None or at >= len(lines):
                     continue
-                line, inner = lines[at]
+                text, inner = lines[at]
                 at += 1
+                start, end = (place - suffix for place in markers.span)
                 include = id(inner) in part.includes
                 applies = takes(inner) and not include and markers.marker.well_formed
                 unit = inner.parent if isinstance(inner.parent, Item) else inner
@@ -161,13 +164,13 @@ def _placed(check: Check, part: Part) -> list[PlacedMarker]:
                 if not condition and not (applies and markers.marker.identifier):
                     continue
                 found.append(PlacedMarker(
-                    section=number, block=index, fragment=position, offset=markers.span[0],
-                    source=fragment.text[slice(*markers.span)],
+                    section=number, block=index, fragment=position, offset=start,
+                    source=fragment.text[start:end],
                     identifier=markers.marker.identifier if applies else "",
                     condition=condition,
-                    field="suffix" if block.kind in ("ref", "term") else "text",
+                    field="suffix" if suffix else "text",
                     item=fragment.items[-1] if is_list else None,  # type: ignore[union-attr]
                     include_only=include,
-                    line=line if part.file.positioned else None,
+                    line=text.line(text.markers.span[0]) if part.file.positioned else None,
                 ))
     return found

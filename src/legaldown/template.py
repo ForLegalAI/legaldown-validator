@@ -18,7 +18,7 @@ from typing import Any
 
 from .answers import DECISIONS, Answers, AnswersError, Question, as_text, load_answers, parse_answers
 from .assembly import AssemblyResult, Version, assemble, places_asking, reached
-from .files import LoadFile, file_loader
+from .files import LoadFile, file_identity, file_loader
 from .parser import parse
 from .validator.access import Access
 from .validator.content import fixed_by
@@ -110,6 +110,15 @@ class Template:
                 self._refused(version, each.line, each.name, each.file)
                 for each in version.analysis.check.unread if each.kind == "fragment"
             ]
+
+    def _names(self, path: Path) -> str | None:
+        """The path, from the template's folder, by which the template or a file of it names the file at *path*,
+        an image or an earlier document too; None when none does. What it names must not be overwritten."""
+        if self.path is None:
+            return None
+        mine = file_identity(path)
+        named = {self._name, *self._versions[0].analysis.check.access.named}
+        return next((each for each in sorted(named) if file_identity(self.path.parent / each) == mine), None)
 
     @staticmethod
     def _refused(version: Version, line: int, path: str, file: str = "") -> Diagnostic:

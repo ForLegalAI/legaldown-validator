@@ -124,11 +124,15 @@ class MetadataCheck:
                 for at, each in enumerate(path)
             )
             structural = key or path[:1] == ("questions",) or pattern in _STRUCTURAL
+            end = value.start
             for match in _BLANK_RE.finditer(written):
                 start = value.start + match.start()
+                if start < end:
+                    continue  # it is in the directive before it (§11.4)
                 line = self.part.file.line_at(start)
                 limit = self.source.find("\n", start)
                 directive = lex_directive(self.source, start, value.end if limit < 0 else min(limit, value.end))
+                end = directive.end
                 self.with_blank.add(id(value))
                 if match.group(1) == "choose":
                     self.report("choose-invalid", line, "'{{choose:}}' does not stand in frontmatter")
@@ -154,7 +158,7 @@ class MetadataCheck:
             self.report(rule, line, message, level=level)
         self.blanks.append(MetadataBlank(directive, value, path, line, directive.start, directive.end))
         if len(path) == 3 and path[0] == "parties" and path[2] == "date_of_birth" and (
-            kind != "date" or value.text.strip() != directive.source
+            kind != "date" or (directive.start, directive.end) != (value.start + 1, value.end - 1)
         ):
             self.report("date-of-birth-invalid", line, "a placeholder for a date of birth is the whole value and has type=date")
 
@@ -370,8 +374,8 @@ class MetadataCheck:
                 self.report("condition-invalid", entry.lines["when"], "'when' holds no condition")
             return
         condition = parse_condition(written)
-        known = not isinstance(self.part.file.document.metadata.fields.get("questions"), (str, list))
-        problem = self.check.questions.condition_problem(condition) if condition is None or known else ""
+        known = condition is None or self.check.questions_known
+        problem = self.check.questions.condition_problem(condition) if known else ""
         if problem:
             self.report("condition-invalid", entry.lines["when"], f"the condition '{written}' is not valid: {problem}")
             return
@@ -482,9 +486,15 @@ class QuestionsCheck:
         if self.check.is_template and attachments is not None and attachments.kind == "list" and attachments.items:
             line = self.metadata._line(root, "attachments")
             if attachments.flow or any(
-                each.flow or each.kind == "map" and next(iter(each.entries), "id") != "id" for each in attachments.items
+                each.flow or each.kind == "map" and (next(iter(each.entries), "id") != "id" or not self._on_its_dash(each))
+                for each in attachments.items
             ):
                 self._invalid(line, "in a template, 'attachments' is written in block style, each entry beginning with '- id:'")
+
+    def _on_its_dash(self, entry: Value) -> bool:
+        """True if *entry*, of a list in block style, begins on the line of its ``-``."""
+        file = self.metadata.part.file
+        return file.source[file.starts[entry.line - 1]:entry.start].strip(" \t") == "-"
 
     def _question(self, question: str, line: int, value: Value, uses: list[tuple[Directive, str]]) -> None:
         if not is_identifier(question):
@@ -537,6 +547,8 @@ class QuestionsCheck:
         if default.kind != "text":
             self._invalid(line, "a default is a text, as an answer is")
             return
+        if kind in ("money", "duration") and is_number(default.text) and not uses and self.check.fragments_unread:
+            return  # a placeholder in an unread file may fix the currency or unit (§17.2)
         fixed = {found for directive, _kind in uses if (found := fixed_by(directive, kind))}
         every = bool(uses) and all(fixed_by(directive, kind) for directive, _kind in uses)
         problem = answer_problem(default.text, kind, choices, next(iter(fixed)) if every and len(fixed) == 1 else "")

@@ -72,8 +72,11 @@ fragment on its own reads no files.
 
 ## Limits
 
-Time grows in proportion to the length of a document, also for one built to be slow
-(`tests/test_limits.py`). Three limits on nesting serve that:
+Time grows about in proportion to the length of a document, also for the forms that
+`tests/test_limits.py` lists, which are built to be slow. One is known that takes longer: very many
+parts with one identifier and conditions on several different questions, where each part is compared
+with the others. A report suggests a similar identifier ("did you mean") only as long as looking for
+one takes little time. Three limits on nesting apply:
 
 | Limit | Beyond it |
 |---|---|

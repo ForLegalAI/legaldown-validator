@@ -13,8 +13,9 @@ from .metadata import MetadataCheck, is_newer
 from .parts import Check, Include, Part
 
 
-def read_document(check: Check, main: Part) -> MetadataCheck:
-    """Read *main* and the files it is made of into *check*, and check each of them on its own."""
+def read_document(check: Check, main: Part, *, template: bool | None = None) -> MetadataCheck:
+    """Read *main* and the files it is made of into *check*, and check each of them on its own.
+    *template*: whether it is a template, None for what its content says."""
     check.parts.append(main)
     metadata = main.file.document.metadata
     front = main.file.frontmatter
@@ -32,7 +33,9 @@ def read_document(check: Check, main: Part) -> MetadataCheck:
     elif front is not None:
         check.report("fragment-has-frontmatter", main, 1, _HAS_FRONTMATTER)
         frontmatter.root = None
-    if not check.is_template:
+    if template is not None:
+        check.is_template = template
+    if not check.is_template and template is None:
         check.is_template = (
             readable and main.role == "main" and "questions" in (front.root.entries if front is not None else {})
             or any(entry.presence for entry in frontmatter.attachments)
@@ -40,10 +43,10 @@ def read_document(check: Check, main: Part) -> MetadataCheck:
             or any(holds_condition(part) for part in check.parts)
         )
     ContentCheck(check, main).run()
+    nodes = {id(include.part): include.node for include in main.includes.values()}
     for part in check.parts[1:]:
         if part.role == "include":
-            include = next(each for each in main.includes.values() if each.part is part)
-            part.presence = main.presence_of(include.node)
+            part.presence = main.presence_of(nodes[id(part)])
         ContentCheck(check, part).run()
     check.parts.sort(key=lambda part: part.order)
     check.uses.sort(key=lambda use: check.position(use.part, use.line))
@@ -90,8 +93,9 @@ def _read_include(check: Check, main: Part, include: Include, used: dict[str, st
         check.report("include-not-legaldown", main, line, f"'{path}' is no LegalDown file (.lgd, .legaldown, .legal.md)")
         check.skip(include.name, "fragment", main, line, mentioned=False)
         return
+    not_read = len(check.unread)
     include.part = _fragment(check, main, path, include.name, line, "include", used)
-    include.unread = include.part is None
+    include.unread = len(check.unread) > not_read  # (a file that is used twice is read, at its first place)
     if include.part is None:
         return
     section = include.node.section
@@ -123,7 +127,7 @@ def _fragment(
     if text is None:
         if found == "missing":
             rule = "include-file-missing" if role == "include" else "attachment-file-missing"
-            check.report(rule, main, line, f"the file '{path}' does not exist")
+            check.report(rule, main, line, access.absent(name, path))
         check.skip(name, "fragment", main, line)
         return None
     document = parse(text, filename=name, on_frontmatter_error="keep")
