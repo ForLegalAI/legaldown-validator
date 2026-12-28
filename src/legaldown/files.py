@@ -36,6 +36,19 @@ def has_uri_scheme(path: str) -> bool:
     return _URI_SCHEME_RE.match(path) is not None
 
 
+def as_relative(name: str) -> str:
+    """The relative path *name*, with ``./`` before it when it would read as having a URI scheme without it."""
+    return f"./{name}" if has_uri_scheme(name) else name
+
+
+def normalized_path(path: str) -> str:
+    """*path* normalized (``posixpath.normpath``), and relative if it is: ``./a:b.lgd`` and ``x/../a:b.lgd``
+    are ``./a:b.lgd``, since ``a:b.lgd`` would have a scheme (§2.3) and, with a drive letter, lead out of a
+    folder it is joined to on Windows."""
+    normalized = posixpath.normpath(path)
+    return normalized if has_uri_scheme(path) else as_relative(normalized)
+
+
 def is_absolute_reference(path: str) -> bool:
     """True if *path*, as a document names a file (§2.3), is not a relative path: it
     begins with a URI scheme, or with ``/`` or ``\\`` (an absolute path, ``//host``,
@@ -96,7 +109,7 @@ def _check_relative(path: str, depth: int | None = None) -> tuple[str, Literal["
     one is configured: a leading ``../`` run that stays within the root is then a path to read."""
     if not path or "\\" in path or "\0" in path or is_absolute_reference(path):
         return "", "invalid"
-    normalized = posixpath.normpath(path)
+    normalized = normalized_path(path)
     if normalized == ".":
         return normalized, "invalid"
     if normalized == ".." or normalized.startswith("../"):
@@ -120,7 +133,7 @@ def relative_path_check(
 
 
 def relative_path(path: str, *, depth: int | None = None) -> str | None:
-    """*path*, as a document names a file it refers to, normalized — ``/``-separated,
+    """*path*, as a document names a file it refers to, normalized (``normalized_path``) — ``/``-separated,
     within the directory of the document (§2.3) — or None when it is not such a path:
     empty, absolute, with a URI scheme (``https://x``, ``file:///x``, a drive letter),
     a backslash or a null byte, or leading out of the directory
