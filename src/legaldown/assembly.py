@@ -663,12 +663,16 @@ def assemble(versions: list[Version], answers: Mapping[str, str], name: str) -> 
     access = versions[0].analysis.check.access
     known = {name: texts[0], **outputs} if name else outputs
     checked = replace(access, load=_Overlay(known, access), _texts={})
+    # By file, the name its findings have: translations find the same ones again, by another path (``../en/nda.lgd``).
+    names = {access.identity(version.path): version.path for version in versions[1:]}
+    if name:
+        names.setdefault(access.identity(name), versions[0].analysis.check.main.name)
     for version, text in zip(versions, texts, strict=True):
         original = version.analysis.check.main
         document = parse(text, filename=original.name, on_frontmatter_error="keep")
         for each in analyse(document, access=checked, path_from=version.path).result().diagnostics:
-            if name and each.file == name:  # a translation names the template by its path: the same finding
-                each = replace(each, file=versions[0].analysis.check.main.name)
+            if each.file:
+                each = replace(each, file=names.setdefault(access.identity(each.file), each.file))
             if each not in diagnostics:
                 diagnostics.append(each)
     if any(each.level == "error" for each in diagnostics):

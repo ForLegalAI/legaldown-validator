@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+from pathlib import Path
 
 import pytest
 
@@ -31,6 +32,13 @@ questions:
 
 def _template(body: str, files: dict[str, str] | None = None, front: str = FRONT, **options) -> Template:
     return parse_template(front + body, resolve=(files or {}).get, **options)
+
+
+def _link(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("symbolic links are not available")
 
 
 def _body(result) -> str:
@@ -168,7 +176,7 @@ def test_an_earlier_document_that_a_link_takes_out_of_the_folder_is_not_missing(
     (tmp_path / "in").mkdir()
     (tmp_path / "in" / "t.lgd").write_text(_AMENDS, encoding="utf-8")
     (tmp_path / "old.lgd").write_text("# O\n\nx\n", encoding="utf-8")
-    (tmp_path / "in" / "old.lgd").symlink_to(tmp_path / "old.lgd")
+    _link(tmp_path / "in" / "old.lgd", tmp_path / "old.lgd")
     _assembles_as_checked(load_template(tmp_path / "in" / "t.lgd"))
     [problem] = load_template(tmp_path / "in" / "t.lgd", document_root=tmp_path / "in").problems
     assert problem.rule == "path-outside-root"
@@ -231,20 +239,49 @@ def test_a_translation_with_an_error_stops_assembly():
     assert ("ref-broken", "de.lgd") in {(each.rule, each.file) for each in template.problems}
 
 
+_LINKED = "---\ntitle: T\nlanguage: {}\ntranslations:\n  {}: {}\n---\n\n# A\n\n"
+
+
+def _automatic(result) -> list[str]:
+    """The files with a heading without an identifier, a Warning of each linked document's check."""
+    assert result.ok, result.diagnostics
+    return [d.file for d in result.diagnostics if d.rule == "translation-authoritative-absent"]
+
+
 @pytest.mark.parametrize("name", ["t.lgd", "./t:v2.lgd"])
 @pytest.mark.parametrize("has_path", [False, True])
 def test_a_finding_in_the_template_that_its_translation_repeats_is_reported_once(name, has_path):
     # The translation names the template by its path, not as the template's own findings do.
-    front = "---\ntitle: T\nlanguage: {}\ntranslations:\n  {}: {}\n---\n\n# A\n\nx\n"
     own = name.removeprefix("./") if has_path else ""
     template = parse_template(
-        front.format("en", "cs", "cs.lgd"), resolve={"cs.lgd": front.format("cs", "en", name)}.get,
+        _LINKED.format("en", "cs", "cs.lgd"), resolve={"cs.lgd": _LINKED.format("cs", "en", name)}.get,
         path=f"docs/{own}" if own else None,
     )
-    result = template.form().assemble()
-    assert [(d.rule, d.file) for d in result.diagnostics] == [
-        ("translation-authoritative-absent", own), ("translation-authoritative-absent", "cs.lgd"),
-    ]
+    assert _automatic(template.form().assemble()) == [own, "cs.lgd"]
+
+
+@pytest.mark.parametrize("included", [False, True])
+def test_a_finding_that_a_translation_in_another_folder_repeats_is_reported_once(tmp_path, included):
+    for own, other in (("en", "cs"), ("cs", "en")):
+        text = _LINKED.format(own, other, f"../{other}/t.lgd")
+        (tmp_path / own).mkdir()
+        (tmp_path / own / "t.lgd").write_text(text.replace("# A", "{{include: p.lgd}}") if included else text, encoding="utf-8")
+        (tmp_path / own / "p.lgd").write_text("# A\n", encoding="utf-8")
+    name = "p.lgd" if included else "t.lgd"
+    result = load_template(tmp_path / "en" / "t.lgd", document_root=tmp_path).form().assemble()
+    assert _automatic(result) == [name, f"../cs/{name}"]
+
+
+def test_a_finding_that_a_translation_repeats_of_a_linked_template_is_reported_once(tmp_path):
+    (tmp_path / "t.lgd").write_text(_LINKED.format("en", "cs", "cs.lgd"), encoding="utf-8")
+    (tmp_path / "cs.lgd").write_text(_LINKED.format("cs", "en", "t.lgd"), encoding="utf-8")
+    _link(tmp_path / "l.lgd", tmp_path / "t.lgd")
+    assert _automatic(load_template(tmp_path / "l.lgd").form().assemble()) == ["l.lgd", "cs.lgd"]
+
+
+def test_a_finding_in_a_translation_that_links_itself_by_mistake_keeps_its_file():
+    template = parse_template(_LINKED.format("en", "cs", "cs.lgd"), resolve={"cs.lgd": _LINKED.format("cs", "en", "cs.lgd")}.get)
+    assert _automatic(template.form().assemble()) == ["", "cs.lgd"]
 
 
 # ── The answers it was given stay out of the source ───────────────
