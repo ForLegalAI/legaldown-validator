@@ -18,8 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-#: Reads a file the document refers to, by its path as the document writes it
-#: (relative, ``/``-separated); ``None`` when there is no such file.
+#: Reads a file the document refers to, by its path from the folder of the document
+#: (relative, ``/``-separated, normalized: ``normalized_path``); ``None`` when there is no such file.
 LoadFile = Callable[[str], "str | None"]
 
 

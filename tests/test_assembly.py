@@ -272,6 +272,17 @@ def test_a_finding_that_a_translation_in_another_folder_repeats_is_reported_once
     assert _automatic(result) == [name, f"../cs/{name}"]
 
 
+def test_a_finding_that_only_the_translation_has_names_the_file_as_the_result_does(tmp_path):
+    for own, other, heading in (("en", "cs", "# A"), ("cs", "en", "# A {#a}")):
+        text = _LINKED.format(own, other, f"../{other}/t.lgd").replace("# A", "{{include: p.lgd}}")
+        (tmp_path / own).mkdir()
+        (tmp_path / own / "t.lgd").write_text(
+            text.replace("language: en\n", "language: en\nauthoritative: en\n"), encoding="utf-8")
+        (tmp_path / own / "p.lgd").write_text(heading + "\n", encoding="utf-8")
+    result = load_template(tmp_path / "en" / "t.lgd", document_root=tmp_path).form().assemble()
+    assert _automatic(result) == ["p.lgd"] and "p.lgd" in result.files
+
+
 def test_a_finding_that_a_translation_repeats_of_a_linked_template_is_reported_once(tmp_path):
     (tmp_path / "t.lgd").write_text(_LINKED.format("en", "cs", "cs.lgd"), encoding="utf-8")
     (tmp_path / "cs.lgd").write_text(_LINKED.format("cs", "en", "t.lgd"), encoding="utf-8")

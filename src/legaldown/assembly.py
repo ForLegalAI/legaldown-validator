@@ -667,6 +667,8 @@ def assemble(versions: list[Version], answers: Mapping[str, str], name: str) -> 
     names = {access.identity(version.path): version.path for version in versions[1:]}
     if name:
         names.setdefault(access.identity(name), versions[0].analysis.check.main.name)
+    for path in outputs:
+        names.setdefault(access.identity(path), path)
     for version, text in zip(versions, texts, strict=True):
         original = version.analysis.check.main
         document = parse(text, filename=original.name, on_frontmatter_error="keep")
