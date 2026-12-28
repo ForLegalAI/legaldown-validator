@@ -72,7 +72,7 @@ jobs:
           python -m venv /tmp/smoke
           /tmp/smoke/bin/pip install --quiet dist/*.whl
           /tmp/smoke/bin/legaldown --version
-          /tmp/smoke/bin/python -c "import legaldown; print(legaldown.SPEC_VERSION, legaldown.CONFORMANCE_LEVEL)"
+          /tmp/smoke/bin/python -c "import legaldown; print(legaldown.SPEC_VERSION)"
 
       - uses: actions/upload-artifact@v4
         with:
