@@ -150,13 +150,13 @@ def _placed(check: Check, part: Part) -> list[PlacedMarker]:
                 if not fragment.anchor or "{" not in fragment.text:
                     continue
                 # (What follows a directive that the model holds apart is only the end of a paragraph's text.)
-                suffix = block.kind in ("ref", "term")
-                markers = read_markers(scan("x" + fragment.text if suffix else fragment.text))
+                held = block.kind in ("definition", "ref", "term")
+                markers = read_markers(scan("x" + fragment.text if held else fragment.text))
                 if markers.marker is None or at >= len(lines):
                     continue
                 text, inner = lines[at]
                 at += 1
-                start, end = (place - suffix for place in markers.span)
+                start, end = (place - held for place in markers.span)
                 include = id(inner) in part.includes
                 applies = takes(inner) and not include and markers.marker.well_formed
                 unit = inner.parent if isinstance(inner.parent, Item) else inner
@@ -168,7 +168,7 @@ def _placed(check: Check, part: Part) -> list[PlacedMarker]:
                     source=fragment.text[start:end],
                     identifier=markers.marker.identifier if applies else "",
                     condition=condition,
-                    field="suffix" if suffix else "text",
+                    field="suffix" if block.kind in ("ref", "term") else "text",
                     item=fragment.items[-1] if is_list else None,  # type: ignore[union-attr]
                     include_only=include,
                     line=text.line(text.markers.span[0]) if part.file.positioned else None,
