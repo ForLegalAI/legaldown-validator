@@ -231,6 +231,22 @@ def test_a_translation_with_an_error_stops_assembly():
     assert ("ref-broken", "de.lgd") in {(each.rule, each.file) for each in template.problems}
 
 
+@pytest.mark.parametrize("name", ["t.lgd", "./t:v2.lgd"])
+@pytest.mark.parametrize("has_path", [False, True])
+def test_a_finding_in_the_template_that_its_translation_repeats_is_reported_once(name, has_path):
+    # The translation names the template by its path, not as the template's own findings do.
+    front = "---\ntitle: T\nlanguage: {}\ntranslations:\n  {}: {}\n---\n\n# A\n\nx\n"
+    own = name.removeprefix("./") if has_path else ""
+    template = parse_template(
+        front.format("en", "cs", "cs.lgd"), resolve={"cs.lgd": front.format("cs", "en", name)}.get,
+        path=f"docs/{own}" if own else None,
+    )
+    result = template.form().assemble()
+    assert [(d.rule, d.file) for d in result.diagnostics] == [
+        ("translation-authoritative-absent", own), ("translation-authoritative-absent", "cs.lgd"),
+    ]
+
+
 # ── The answers it was given stay out of the source ───────────────
 
 

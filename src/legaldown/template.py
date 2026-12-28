@@ -369,8 +369,8 @@ def parse_template(
     path: str | os.PathLike[str] | None = None,
 ) -> Template:
     """A ``Template`` from its source *text*. *resolve* reads the files it is made of — a
-    relative path to the file's text, or ``None`` when there is none (``file_loader`` for
-    files on disk). Without it they are read from the folder of *path*, where the template
+    relative path, as for ``validate``, to the file's text, or ``None`` when there is none
+    (``file_loader`` for files on disk). Without it they are read from the folder of *path*, where the template
     lies; without either, a template with such files is refused (``Template.problems``)."""
     return Template(text, resolve=resolve, document_root=document_root, path=path)
 

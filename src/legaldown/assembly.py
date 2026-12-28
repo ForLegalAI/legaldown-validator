@@ -38,7 +38,8 @@ class AssemblyResult:
 
     ``output`` is the assembled document; ``files`` its included files and LegalDown
     attachment files that remain, and the linked translations with theirs, by their path from
-    the folder of the template. A file left without text is ``""``. Both are empty when
+    the folder of the template, normalized; only one that would read as a URI without it keeps
+    its ``./`` (``./a:b.lgd``). A file left without text is ``""``. Both are empty when
     an Error stopped assembly, or when the assembled document has one (``output_failed``).
 
     ``diagnostics`` are those of the template when it has Errors; otherwise those of the
@@ -665,8 +666,11 @@ def assemble(versions: list[Version], answers: Mapping[str, str], name: str) -> 
     for version, text in zip(versions, texts, strict=True):
         original = version.analysis.check.main
         document = parse(text, filename=original.name, on_frontmatter_error="keep")
-        found = analyse(document, access=checked, path_from=version.path)
-        diagnostics += [each for each in found.result().diagnostics if each not in diagnostics]
+        for each in analyse(document, access=checked, path_from=version.path).result().diagnostics:
+            if name and each.file == name:  # a translation names the template by its path: the same finding
+                each = replace(each, file=versions[0].analysis.check.main.name)
+            if each not in diagnostics:
+                diagnostics.append(each)
     if any(each.level == "error" for each in diagnostics):
         return AssemblyResult(diagnostics=diagnostics, output_failed=True)
     return AssemblyResult(texts[0], outputs, diagnostics)
