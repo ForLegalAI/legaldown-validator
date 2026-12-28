@@ -148,6 +148,38 @@ def test_a_file_that_is_not_read_stops_assembly():
     assert (problem.rule, problem.line) == ("check-not-performed", 22)
 
 
+_AMENDS = FRONT.replace("parties:", "amends:\n  title: Old\n  file: old.lgd\nparties:", 1) + "# A {#a}\n\nx {when=vat}\n\ny\n"
+
+
+def _assembles_as_checked(template: Template) -> None:
+    """The template is assembled, and its document has the one Warning it has itself."""
+    result = template.form({"vat": "true"}).assemble()
+    assert result.ok and not result.output_failed, result.diagnostics
+    assert _rules(result.diagnostics) == [("check-not-performed", "warning")]
+    assert result.diagnostics[0].message == template.validation.diagnostics[0].message
+
+
+def test_an_earlier_document_that_nobody_looks_for_is_not_missing():
+    """#162: what is not known of the template's file is not known of the document's (§17.2)."""
+    _assembles_as_checked(parse_template(_AMENDS))
+
+
+def test_an_earlier_document_that_a_link_takes_out_of_the_folder_is_not_missing(tmp_path):
+    (tmp_path / "in").mkdir()
+    (tmp_path / "in" / "t.lgd").write_text(_AMENDS, encoding="utf-8")
+    (tmp_path / "old.lgd").write_text("# O\n\nx\n", encoding="utf-8")
+    (tmp_path / "in" / "old.lgd").symlink_to(tmp_path / "old.lgd")
+    _assembles_as_checked(load_template(tmp_path / "in" / "t.lgd"))
+    [problem] = load_template(tmp_path / "in" / "t.lgd", document_root=tmp_path / "in").problems
+    assert problem.rule == "path-outside-root"
+
+
+def test_an_earlier_document_that_is_looked_for_and_not_there_is_an_error(tmp_path):
+    (tmp_path / "t.lgd").write_text(_AMENDS, encoding="utf-8")
+    for template in (parse_template(_AMENDS, resolve=lambda path: None), load_template(tmp_path / "t.lgd")):
+        assert _rules(template.problems) == [("amends-file-missing", "error")]
+
+
 def test_the_files_are_read_once_from_the_folder_of_the_template(tmp_path):
     (tmp_path / "t.lgd").write_text(FRONT + "# A {#a}\n\n{{include: part.lgd}}\n", encoding="utf-8")
     (tmp_path / "part.lgd").write_text("Hello {{placeholder: name}}.\n", encoding="utf-8")
