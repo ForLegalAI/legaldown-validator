@@ -101,7 +101,7 @@ from .validator import (
     validate,
 )
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 
 #: What this implementation claims (§17.1), and for which files. Rendering is not among it. Which
 #: files it reads: https://github.com/ForLegalAI/legaldown-validator/blob/main/CONFORMANCE.md

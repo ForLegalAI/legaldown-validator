@@ -138,7 +138,7 @@ main documents, or check a folder that holds only such files with `--fragment`.
 ```json
 {
   "legaldown_spec": "0.3",
-  "validator_version": "0.7.0",
+  "validator_version": "0.7.1",
   "diagnostics": [
     {
       "file": "contract.lgd",
