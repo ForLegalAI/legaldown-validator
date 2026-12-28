@@ -18,7 +18,7 @@ from typing import Any
 
 from .answers import DECISIONS, Answers, AnswersError, Question, as_text, load_answers, parse_answers
 from .assembly import AssemblyResult, Version, assemble, places_asking, reached
-from .files import LoadFile, file_identity, file_loader
+from .files import LoadFile, as_relative, file_identity, file_loader
 from .parser import parse
 from .validator.access import Access
 from .validator.content import fixed_by
@@ -73,8 +73,9 @@ class Template:
         path: str | os.PathLike[str] | None = None,
     ) -> None:
         self.path: Path | None = None if path is None else Path(path).absolute()
-        self._name = self.path.name if self.path is not None else ""
-        document = parse(text, filename=self._name)
+        filename = self.path.name if self.path is not None else ""
+        self._name = as_relative(filename)  # (as its files name it)
+        document = parse(text, filename=filename)
         access = Access.of(self.path, resolve, None if document_root is None else Path(document_root).absolute())
         self._versions = [Version(text, analyse(document, access=access))]
         self._unread: list[Diagnostic] = []
@@ -368,8 +369,8 @@ def parse_template(
     path: str | os.PathLike[str] | None = None,
 ) -> Template:
     """A ``Template`` from its source *text*. *resolve* reads the files it is made of — a
-    relative path to the file's text, or ``None`` when there is none (``file_loader`` for
-    files on disk). Without it they are read from the folder of *path*, where the template
+    relative path, as for ``validate``, to the file's text, or ``None`` when there is none
+    (``file_loader`` for files on disk). Without it they are read from the folder of *path*, where the template
     lies; without either, a template with such files is refused (``Template.problems``)."""
     return Template(text, resolve=resolve, document_root=document_root, path=path)
 

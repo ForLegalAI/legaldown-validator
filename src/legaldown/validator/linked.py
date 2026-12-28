@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from itertools import zip_longest
 from typing import Any
 
+from ..files import as_relative
 from ..parser import parse
 from ..source import Item, Node, Section, SourceFile
 from .access import is_legaldown
@@ -69,7 +70,7 @@ def import_definitions(check: Check, metadata: MetadataCheck) -> Imported | None
     line = amends.entries["file"].key.line
     path = file.text
     name = check.access.join(main.path, path)
-    seen = {check.access.identity(check.access.join("", main.file.name)) if not main.path else check.access.identity(main.path)}
+    seen = {check.access.identity(check.access.join("", as_relative(main.file.name))) if not main.path else check.access.identity(main.path)}
     first = True
     while True:
         def unread(*, mentioned: bool = True, named: str = name) -> Imported:

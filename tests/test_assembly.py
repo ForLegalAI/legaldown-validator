@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+from pathlib import Path
 
 import pytest
 
@@ -31,6 +32,13 @@ questions:
 
 def _template(body: str, files: dict[str, str] | None = None, front: str = FRONT, **options) -> Template:
     return parse_template(front + body, resolve=(files or {}).get, **options)
+
+
+def _link(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("symbolic links are not available")
 
 
 def _body(result) -> str:
@@ -148,6 +156,38 @@ def test_a_file_that_is_not_read_stops_assembly():
     assert (problem.rule, problem.line) == ("check-not-performed", 22)
 
 
+_AMENDS = FRONT.replace("parties:", "amends:\n  title: Old\n  file: old.lgd\nparties:", 1) + "# A {#a}\n\nx {when=vat}\n\ny\n"
+
+
+def _assembles_as_checked(template: Template) -> None:
+    """The template is assembled, and its document has the one Warning it has itself."""
+    result = template.form({"vat": "true"}).assemble()
+    assert result.ok and not result.output_failed, result.diagnostics
+    assert _rules(result.diagnostics) == [("check-not-performed", "warning")]
+    assert result.diagnostics[0].message == template.validation.diagnostics[0].message
+
+
+def test_an_earlier_document_that_nobody_looks_for_is_not_missing():
+    """#162: what is not known of the template's file is not known of the document's (§17.2)."""
+    _assembles_as_checked(parse_template(_AMENDS))
+
+
+def test_an_earlier_document_that_a_link_takes_out_of_the_folder_is_not_missing(tmp_path):
+    (tmp_path / "in").mkdir()
+    (tmp_path / "in" / "t.lgd").write_text(_AMENDS, encoding="utf-8")
+    (tmp_path / "old.lgd").write_text("# O\n\nx\n", encoding="utf-8")
+    _link(tmp_path / "in" / "old.lgd", tmp_path / "old.lgd")
+    _assembles_as_checked(load_template(tmp_path / "in" / "t.lgd"))
+    [problem] = load_template(tmp_path / "in" / "t.lgd", document_root=tmp_path / "in").problems
+    assert problem.rule == "path-outside-root"
+
+
+def test_an_earlier_document_that_is_looked_for_and_not_there_is_an_error(tmp_path):
+    (tmp_path / "t.lgd").write_text(_AMENDS, encoding="utf-8")
+    for template in (parse_template(_AMENDS, resolve=lambda path: None), load_template(tmp_path / "t.lgd")):
+        assert _rules(template.problems) == [("amends-file-missing", "error")]
+
+
 def test_the_files_are_read_once_from_the_folder_of_the_template(tmp_path):
     (tmp_path / "t.lgd").write_text(FRONT + "# A {#a}\n\n{{include: part.lgd}}\n", encoding="utf-8")
     (tmp_path / "part.lgd").write_text("Hello {{placeholder: name}}.\n", encoding="utf-8")
@@ -197,6 +237,62 @@ def test_a_translation_that_is_not_there_stops_assembly():
 def test_a_translation_with_an_error_stops_assembly():
     template = parse_template(_ENGLISH, resolve={"de.lgd": _GERMAN + "\n{{ref: nowhere}}\n"}.get)
     assert ("ref-broken", "de.lgd") in {(each.rule, each.file) for each in template.problems}
+
+
+_LINKED = "---\ntitle: T\nlanguage: {}\ntranslations:\n  {}: {}\n---\n\n# A\n\n"
+
+
+def _automatic(result) -> list[str]:
+    """The files with a heading without an identifier, a Warning of each linked document's check."""
+    assert result.ok, result.diagnostics
+    return [d.file for d in result.diagnostics if d.rule == "translation-authoritative-absent"]
+
+
+@pytest.mark.parametrize("name", ["t.lgd", "./t:v2.lgd"])
+@pytest.mark.parametrize("has_path", [False, True])
+def test_a_finding_in_the_template_that_its_translation_repeats_is_reported_once(name, has_path):
+    # The translation names the template by its path, not as the template's own findings do.
+    own = name.removeprefix("./") if has_path else ""
+    template = parse_template(
+        _LINKED.format("en", "cs", "cs.lgd"), resolve={"cs.lgd": _LINKED.format("cs", "en", name)}.get,
+        path=f"docs/{own}" if own else None,
+    )
+    assert _automatic(template.form().assemble()) == [own, "cs.lgd"]
+
+
+@pytest.mark.parametrize("included", [False, True])
+def test_a_finding_that_a_translation_in_another_folder_repeats_is_reported_once(tmp_path, included):
+    for own, other in (("en", "cs"), ("cs", "en")):
+        text = _LINKED.format(own, other, f"../{other}/t.lgd")
+        (tmp_path / own).mkdir()
+        (tmp_path / own / "t.lgd").write_text(text.replace("# A", "{{include: p.lgd}}") if included else text, encoding="utf-8")
+        (tmp_path / own / "p.lgd").write_text("# A\n", encoding="utf-8")
+    name = "p.lgd" if included else "t.lgd"
+    result = load_template(tmp_path / "en" / "t.lgd", document_root=tmp_path).form().assemble()
+    assert _automatic(result) == [name, f"../cs/{name}"]
+
+
+def test_a_finding_that_only_the_translation_has_names_the_file_as_the_result_does(tmp_path):
+    for own, other, heading in (("en", "cs", "# A"), ("cs", "en", "# A {#a}")):
+        text = _LINKED.format(own, other, f"../{other}/t.lgd").replace("# A", "{{include: p.lgd}}")
+        (tmp_path / own).mkdir()
+        (tmp_path / own / "t.lgd").write_text(
+            text.replace("language: en\n", "language: en\nauthoritative: en\n"), encoding="utf-8")
+        (tmp_path / own / "p.lgd").write_text(heading + "\n", encoding="utf-8")
+    result = load_template(tmp_path / "en" / "t.lgd", document_root=tmp_path).form().assemble()
+    assert _automatic(result) == ["p.lgd"] and "p.lgd" in result.files
+
+
+def test_a_finding_that_a_translation_repeats_of_a_linked_template_is_reported_once(tmp_path):
+    (tmp_path / "t.lgd").write_text(_LINKED.format("en", "cs", "cs.lgd"), encoding="utf-8")
+    (tmp_path / "cs.lgd").write_text(_LINKED.format("cs", "en", "t.lgd"), encoding="utf-8")
+    _link(tmp_path / "l.lgd", tmp_path / "t.lgd")
+    assert _automatic(load_template(tmp_path / "l.lgd").form().assemble()) == ["l.lgd", "cs.lgd"]
+
+
+def test_a_finding_in_a_translation_that_links_itself_by_mistake_keeps_its_file():
+    template = parse_template(_LINKED.format("en", "cs", "cs.lgd"), resolve={"cs.lgd": _LINKED.format("cs", "en", "cs.lgd")}.get)
+    assert _automatic(template.form().assemble()) == ["", "cs.lgd"]
 
 
 # ── The answers it was given stay out of the source ───────────────

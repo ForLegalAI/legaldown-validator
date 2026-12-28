@@ -14,6 +14,7 @@ from ..files import (
     is_absolute_reference,
     loader_identity,
     names_below,
+    normalized_path,
     relative_path,
 )
 
@@ -55,7 +56,7 @@ class Access:
     @staticmethod
     def join(folder_of: str, path: str) -> str:
         """*path*, as the file named *folder_of* writes it, as a name."""
-        return posixpath.normpath(posixpath.join(posixpath.dirname(folder_of), path))
+        return normalized_path(posixpath.join(posixpath.dirname(folder_of), path))
 
     def problem(self, name: str, written: str, *, source: str | None = None) -> str:
         """The rule that the path *written* breaks by its text alone (§2.3), or ``""``.
@@ -79,7 +80,7 @@ class Access:
             found = find(name)
             if found == "there" and is_legaldown(name) and self.read(name) is None:
                 return "missing"  # it is not UTF-8: a file with another encoding counts as missing (§2.1)
-            if found in ("there", "missing", "outside"):
+            if found in ("there", "missing", "outside", "unread"):
                 return "unread" if found == "outside" and not self.rooted else found
         if self.read(name) is not None:
             return "there"

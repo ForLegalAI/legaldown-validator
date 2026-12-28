@@ -57,7 +57,8 @@ def validate(
     resolve:
         Reads a file that the document names: ``(path) -> text | None``, with
         ``None`` for one that is not there. The path is relative to the document's
-        folder, normalized. By default the files are read from the folder of
+        folder, normalized; only one that would read as a URI without it keeps its
+        ``./`` (``./a:b.lgd``). By default the files are read from the folder of
         ``document.path`` (``file_loader``); a document without a path reads none.
         ``check-not-performed`` names the files that were not read (§17.2).
     document_root:

@@ -8,9 +8,10 @@ never a file; the second runs only when a document root is configured
 """
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
@@ -24,6 +25,7 @@ from legaldown.files import (
     names_below,
     relative_path,
 )
+from legaldown.validator.access import Access
 
 _RULES = {"path-not-relative", "path-outside-root"}
 _ROOT_FRONT = "---\ntitle: T\n---\n\n"
@@ -366,10 +368,140 @@ def test_relative_path_refuses_a_scheme_and_a_url(path):
 @pytest.mark.parametrize(
     ("path", "relative"),
     [("a.lgd", "a.lgd"), ("sub/a.lgd", "sub/a.lgd"), ("./sub//a.lgd", "sub/a.lgd"), ("sub/../a.lgd", "a.lgd"), ("sub/a:b.lgd", "sub/a:b.lgd"),
-     ("./a:b.lgd", "a:b.lgd"), ("a.b+c/x.lgd", "a.b+c/x.lgd"), ("1a/x:y", "1a/x:y")],
+     ("./a:b.lgd", "./a:b.lgd"), ("sub/../a:b.lgd", "./a:b.lgd"), ("./C:/x", "./C:/x"), ("a.b+c/x.lgd", "a.b+c/x.lgd"), ("1a/x:y", "1a/x:y")],
 )
 def test_relative_path_still_reads_a_relative_one(path, relative):
     assert relative_path(path) == relative
+
+
+# A file name with a colon (#163): ``a:b.lgd`` is a URI, ``./a:b.lgd`` and ``sub/../a:b.lgd`` are the file --------
+
+_COLON = """---
+title: T
+language: en
+attachments:
+  - id: plan
+    title: Plan
+    file: ./plan:v2.pdf
+  - id: terms
+    title: Terms
+    file: sub/../terms:v2.lgd
+translations:
+  cs: ./cs:v2.lgd
+---
+
+# A {#a}
+
+![Plan](./plan:v2.png) ![Plan](sub/../plan:v2.png)
+
+{{include: ./a:b/part.lgd}}
+
+{{attach: plan}} {{attach: terms}}
+"""
+_COLON_TEXTS = {
+    "./terms:v2.lgd": "## B {#b}\n\n![Plan](./plan:v2.png)\n",
+    # Its paths start from its own folder, whose name has the colon.
+    "./a:b/part.lgd": "![Plan](x:y.png) ![Plan](./x:y.png) ![Plan](../plan:v2.png) ![Plan](z.png)\n",
+    "./cs:v2.lgd": _COLON.replace("language: en", "language: cs").replace("cs: ./cs:v2.lgd", "en: ./t:v2.lgd"),
+}
+_COLON_IMAGES = ("plan:v2.png", "plan:v2.pdf", "a:b/x:y.png", "a:b/z.png")
+
+
+@pytest.fixture
+def colons(tmp_path):
+    """The path of ``_COLON``, reached through a symbolic link where there are any, with its files."""
+    folder = tmp_path / "docs"
+    (folder / "a:b").mkdir(parents=True)
+    for name in _COLON_IMAGES:
+        (folder / name).write_bytes(b"x")
+    for name, text in {"t:v2.lgd": _COLON, **_COLON_TEXTS}.items():
+        (folder / name).write_text(text, encoding="utf-8")
+    (tmp_path / "link").symlink_to(folder, target_is_directory=True)
+    return tmp_path / "link" / "t:v2.lgd"
+
+
+_no_colon_in_a_name = pytest.mark.skipif(os.name == "nt", reason="a file name has no colon on Windows")
+
+
+def _reported(result) -> list[tuple[str, str, int | None]]:
+    return [(d.rule, d.file, d.line) for d in result.diagnostics if d.level != "info"]
+
+
+@_no_colon_in_a_name
+@pytest.mark.parametrize("rooted", [False, True])
+def test_a_file_with_a_colon_in_its_name_is_there(colons, rooted, capsys):
+    root = colons.parent if rooted else None
+    only = [("path-not-relative", "./a:b/part.lgd", 1)]  # (``x:y.png``, a URI there too)
+    assert _reported(validate(load(colons), document_root=root)) == only
+    assert main(["validate", str(colons), *(["--document-root", str(root)] if rooted else [])]) == EXIT_DIAGNOSTICS
+    assert capsys.readouterr().out.count("[") == 1
+
+
+@_no_colon_in_a_name
+def test_a_file_with_a_colon_that_is_not_there_is_missing(colons):
+    for name in _COLON_IMAGES:
+        (colons.parent / name).unlink()
+    messages = [d.message for d in validate(load(colons)).diagnostics if d.rule.endswith("-missing")]
+    assert messages == [
+        "the file './plan:v2.pdf' does not exist",
+        "the image file './plan:v2.png' does not exist",
+        "the image file 'sub/../plan:v2.png' does not exist",
+        *(f"the image file '{path}' does not exist" for path in ("./x:y.png", "../plan:v2.png", "z.png")),
+        "the image file './plan:v2.png' does not exist",
+    ]
+
+
+def test_a_resolver_is_asked_for_a_file_with_a_colon_as_a_relative_path():
+    asked: list[str] = []
+
+    def resolve(path: str) -> str | None:
+        asked.append(path)
+        return _COLON_TEXTS.get(path)
+
+    result = validate(parse(_COLON, filename="t:v2.lgd"), resolve=resolve)
+    assert _reported(result) == [("path-not-relative", "./a:b/part.lgd", 1)]
+    assert set(asked) == {*_COLON_TEXTS, "./plan:v2.png", "./plan:v2.pdf", "./a:b/x:y.png", "./a:b/z.png"}
+    assert all(relative_path(path) == path for path in asked)
+
+
+def test_two_spellings_of_a_file_with_a_colon_name_one_file():
+    front = "---\ntitle: T\namends:\n  title: O\n  file: ./x/../t:v2.lgd\n---\n\n# A\n\n"
+    text = front + "{{include: ./a:b.lgd}}\n\n{{include: x/../a:b.lgd}}\n"
+    result = validate(parse(text, filename="t:v2.lgd"), resolve={"./a:b.lgd": "Text.\n"}.get)
+    assert _reported(result) == [("amends-cycle", "t:v2.lgd", 5), ("fragment-repeated", "t:v2.lgd", 12)]
+
+
+@_no_colon_in_a_name
+def test_a_chain_that_returns_to_a_document_with_a_colon_in_its_name_is_a_cycle(colons):
+    text = "---\ntitle: T\namends:\n  title: O\n  file: ./{}:v2.lgd\n---\n\n# A\n"
+    colons.write_text(text.format("o"), encoding="utf-8")
+    (colons.parent / "o:v2.lgd").write_text(text.format("t"), encoding="utf-8")
+    messages = [d.message for d in validate(load(colons)).diagnostics if d.rule == "amends-cycle"]
+    assert messages == ["the chain of amended documents returns to './t:v2.lgd'"]
+
+
+@_no_colon_in_a_name
+def test_a_template_with_colons_in_its_file_names_is_assembled(colons, tmp_path, capsys):
+    part = colons.parent / "a:b" / "part.lgd"
+    part.write_text("![Plan](./x:y.png) {{placeholder: who}}\n", encoding="utf-8")
+    result = legaldown.load_template(colons).form({"who": "Ann"}).assemble()
+    assert result.ok, result.diagnostics
+    assert set(result.files) == {*_COLON_TEXTS}  # (not the template, which its translation names)
+    assert result.files["./a:b/part.lgd"] == '![Plan](./x:y.png) {{text: "Ann"}}\n'
+    (tmp_path / "answers.yaml").write_text("who: Ann\n", encoding="utf-8")
+    assert main(["assemble", str(colons), "--answers", str(tmp_path / "answers.yaml"), "-o", str(tmp_path / "out")]) == EXIT_OK
+    written = {path.relative_to(tmp_path / "out").as_posix() for path in (tmp_path / "out").rglob("*.lgd")}
+    assert written == {"t:v2.lgd", "terms:v2.lgd", "a:b/part.lgd", "cs:v2.lgd"}
+
+
+@pytest.mark.parametrize("path", ["C:/x.png", "C:x.png", "file:///x.png", "file:x.png", "sub/../C:/x.png", "./C:x.png", "./a/../C:x.png"])
+def test_a_name_with_a_colon_stays_in_the_folder_it_is_joined_to_on_windows(path):
+    """``D:\\docs`` joined with ``C:x`` is ``C:x``, on another drive; with ``./C:x`` it is below ``D:\\docs``."""
+    name = Access.join("", path)
+    assert (relative_path(name) is None) == is_absolute_reference(path)
+    if not is_absolute_reference(path):
+        assert name.startswith("./C:") and PureWindowsPath("D:/docs", name).is_relative_to("D:/docs")
+        assert Access.join("./C:/t.lgd", "../" + name) == name and Access.join("sub/t.lgd", "../" + name) == name
 
 
 _AMENDMENT = "---\ntitle: A\namends:\n  title: Original\n  file: {file}\n---\n\n# S\n\nUses {{{{term: services}}}}.\n"

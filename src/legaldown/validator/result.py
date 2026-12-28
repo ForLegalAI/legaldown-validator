@@ -43,8 +43,8 @@ class Diagnostic:
     ``file`` is the name of the document the finding is in (``Document.filename``),
     or, for a finding in an include fragment or attachment file that the validation
     read (``resolve=``, #35), the file's path from the directory of the document,
-    normalised (``part.lgd``, ``schedules/a.lgd``). It is ``""`` for a document
-    without a name.
+    normalised (``part.lgd``, ``schedules/a.lgd``; ``./a:b.lgd`` keeps its ``./``,
+    without which it would read as a URI). It is ``""`` for a document without a name.
 
     ``host_dependent`` is True only in a result of ``validate(fragment=True)``,
     for a finding that the document including the fragment may resolve by

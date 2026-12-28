@@ -303,6 +303,34 @@ def test_a_marker_directly_after_a_reference_is_in_the_index():
     ]
 
 
+@pytest.mark.parametrize(("body", "expected"), [
+    ('"Foo" {{def: foo}} {#fx}', ("fx", "", "{#fx}")),
+    ('"Foo" {{def:}} {#fx}', ("fx", "", "{#fx}")),
+    ('"Foo" {{def: foo}}{when=q}', ("", "q", "{when=q}")),
+    ('"Foo" {{def: foo}}\n{#fx when=q}', ("fx", "q", "{#fx when=q}")),
+    ('"Foo" {{def: foo}} <!-- c --> {#fx} <!-- d -->', ("fx", "", "{#fx}")),
+    ('"Foo" {{def: foo}} means x. {#fx}', ("fx", "", "{#fx}")),
+    ('"Foo" {{def: foo}} {#a} {#b}', None),
+    ("{#fx}", None),
+])
+def test_a_marker_directly_after_a_definition_is_in_the_index(body, expected):
+    # #161: the definition block's text is then only the marker, which the paragraph's is not.
+    document = parse(QUESTION + SECTION + body + "\n\n- {#no}\n- z {#z}\n")
+    *placed, last = validate(document).index.placed_markers
+    assert [(m.identifier, m.condition, m.source) for m in placed] == ([expected] if expected else [])
+    for marker in placed:
+        text = document.sections[0].blocks[marker.block].text
+        assert (marker.field, marker.line) == ("text", document.line_of(0, marker.block) + body.count("\n"))
+        assert text[marker.offset:].startswith(marker.source) and text.count(marker.source) == 1
+    assert (last.identifier, last.item) == ("z", 1)
+
+
+def test_a_condition_directly_after_a_definition_in_the_preamble_is_in_the_index():
+    text = QUESTION + '"Foo" {{def: foo}} {when=q}\n\n"Bar" {{def: bar}} {#no}\n\n# A\n\nx\n'
+    [marker] = validate(parse(text)).index.placed_markers
+    assert (marker.section, marker.block, marker.offset, marker.condition) == (None, 0, 0, "q")
+
+
 # ── The command line ─────────────────────────────────────────────────────────
 
 TEMPLATE = QUESTION + SECTION + "x {when=q}\n\ny\n\n{{include: p.lgd}}\n"

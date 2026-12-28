@@ -256,7 +256,9 @@ the versions that `translations` links (§14).
   `document_root`**, the directory everything must lie within (§2.3). One that leaves the root,
   also by a symbolic link, is `path-outside-root` and never read.
 - `resolve=` reads the files from anywhere else: a function from a path to its text, or `None` for
-  a file that is not there. `file_loader(directory, root=None)` is the one for files on disk.
+  a file that is not there. `file_loader(directory, root=None)` is the one for files on disk. The
+  paths are normalized (`parts/fees.lgd`); only one that would read as a URI without it keeps its
+  `./` (`./fees:v2.lgd`).
 
 ```python
 validate(document, document_root="/srv/contracts")

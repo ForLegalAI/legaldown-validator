@@ -33,7 +33,7 @@ import yaml
 
 from . import SPEC_VERSION, __version__
 from .answers import Answers, AnswersError, load_answers
-from .files import file_identity, within, write_atomically
+from .files import as_relative, file_identity, within, write_atomically
 from .frontmatter import FrontmatterError
 from .parser import load
 from .serializer import write_yaml
@@ -492,7 +492,7 @@ def _assemble(args: argparse.Namespace, state: dict[str, Any]) -> int:
     problem = None
     if out.exists() and not out.is_dir():
         problem = f"{out} is not a directory"
-    elif template_path.name in result.files:
+    elif as_relative(template_path.name) in result.files:
         problem = f"{template_path.name} is both the template and a file it keeps"
     outputs = {template_path.name: result.output, **result.files}
     targets = {relative: within(out, relative) for relative in outputs}
